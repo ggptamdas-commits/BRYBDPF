@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS donors (
   agreed_data_save INTEGER DEFAULT 1,
   created_at TEXT DEFAULT (datetime('now')),
   updated_at TEXT DEFAULT (datetime('now')),
-  next_available_date TEXT
+  next_available_date TEXT,
+  deleted_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_donors_bg ON donors(blood_group);
@@ -150,3 +151,14 @@ CREATE TABLE IF NOT EXISTS telegram_admin_audit (
 
 CREATE INDEX IF NOT EXISTS idx_tg_audit_created ON telegram_admin_audit(created_at);
 CREATE INDEX IF NOT EXISTS idx_tg_audit_entity ON telegram_admin_audit(entity_type, entity_id);
+
+CREATE INDEX IF NOT EXISTS idx_rate_limits_key_created ON rate_limits(key, created_at);
+
+CREATE TABLE IF NOT EXISTS captcha_challenges (
+  id TEXT PRIMARY KEY,
+  answer_hash TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_captcha_expires ON captcha_challenges(expires_at);

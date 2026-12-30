@@ -824,8 +824,8 @@
                   <button onclick="toggleDonorStatus(${d.id})" class="p-1.5 rounded-lg border text-xs font-bold ${isAvail ? 'bg-amber-50 text-amber-600 border-amber-200 hover:bg-amber-100' : 'bg-emerald-50 text-emerald-600 border-emerald-200 hover:bg-emerald-100'}" title="${isAvail ? 'বিশ্রামে পাঠান' : 'প্রস্তুত করুন'}">
                     <i class="fa-solid ${isAvail ? 'fa-pause' : 'fa-play'}"></i>
                   </button>
-                  <button onclick="deleteDonor(${d.id})" class="p-1.5 rounded-lg border bg-red-50 text-red-600 border-red-200 hover:bg-red-100 text-xs" title="মুছে ফেলুন">
-                    <i class="fa-solid fa-trash"></i>
+                  <button onclick="deleteDonor(${d.id}, this.dataset.name)" data-name="${safeDonorName}" class="px-3 py-2 min-h-[40px] rounded-lg border bg-red-50 text-red-600 border-red-200 hover:bg-red-100 text-xs font-bold" title="আর্কাইভ করুন">
+                    <i class="fa-solid fa-box-archive"></i> আর্কাইভ
                   </button>
                 </div>
               </td>
@@ -858,17 +858,17 @@
       }
     }
 
-    async function deleteDonor(id) {
-      if (confirm('আপনি কি নিশ্চিত যে এই ডোনারের তথ্য মুছে ফেলতে চান?')) {
+    async function deleteDonor(id, name) {
+      if (confirm(`"${name || 'এই ডোনার'}"-কে আর্কাইভ করতে চান? তথ্য মুছে যাবে না, তবে তালিকা ও ম্যাচিং থেকে সরে যাবে।`)) {
         try {
           const res = await fetch(`/api/admin/donors/${id}`, { method: 'DELETE' });
           if (res.ok) {
-            showToast('ডোনার মুছে ফেলা হয়েছে', 'success');
+            showToast('ডোনার আর্কাইভ করা হয়েছে', 'success');
             clearAdminDataCache();
             loadDonors(currentDonorPage);
           }
         } catch (e) {
-          showToast('মুছতে ব্যর্থ হয়েছে!', 'error');
+          showToast('আর্কাইভ করতে ব্যর্থ হয়েছে!', 'error');
         }
       }
     }

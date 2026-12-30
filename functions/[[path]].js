@@ -102,26 +102,33 @@ async function sha256Hex(message) {
     .join("");
 }
 
-const DEFAULT_CAPTCHA_SECRET = "";
 const VALID_BLOOD_GROUPS = new Set(["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]);
 const VALID_SUPPORTED_DISTRICTS = new Set(["রংপুর", "নীলফামারী", "দিনাজপুর", "কুড়িগ্রাম", "লালমনিরহাট", "গাইবান্ধা", "ঠাকুরগাঁও", "পঞ্চগড়", "গাজীপুর", "ঢাকা"]);
 const VALID_REQUEST_DISTRICTS = VALID_SUPPORTED_DISTRICTS;
 const VALID_DHAKA_THANAS = new Set(["সাভার", "আশুলিয়া"]);
 
+async function ensureCaptchaTable(env) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS captcha_challenges (id TEXT PRIMARY KEY, answer_hash TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT, created_at TEXT DEFAULT (datetime('now')))").run();
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_captcha_expires ON captcha_challenges(expires_at)").run();
+}
+
 async function generateCaptcha(env) {
+  const secret = env.CAPTCHA_SECRET;
+  if (!secret) throw new Error('CAPTCHA_SECRET is not configured');
+  await ensureCaptchaTable(env);
   const num1 = Math.floor(Math.random() * 8) + 2;
   const num2 = Math.floor(Math.random() * 8) + 1;
   const answer = (num1 + num2).toString();
-  const timestamp = Date.now().toString();
-  const payload = `${answer}:${timestamp}`;
-  const secret = env.CAPTCHA_SECRET || DEFAULT_CAPTCHA_SECRET;
-  if (!secret) throw new Error('CAPTCHA_SECRET is not configured');
-  const sig = await sha256Hex(`${payload}:${secret}`);
-  const token = btoa(`${payload}:${sig}`);
-  return {
-    question: `${num1} + ${num2} = ?`,
-    token
-  };
+  const id = generateRandomToken(32);
+  const answerHash = await sha256Hex(`${id}:${answer}:${secret}`);
+  await env.DB.prepare(
+    "INSERT INTO captcha_challenges (id, answer_hash, expires_at) VALUES (?, ?, datetime('now', '+10 minutes'))"
+  ).bind(id, answerHash).run();
+  if (Math.random() < 0.02) {
+    await env.DB.prepare("DELETE FROM captcha_challenges WHERE expires_at < datetime('now', '-1 hour')").run().catch(() => {});
+  }
+  // The token is only a random challenge id; the answer never leaves the server.
+  return { question: `${num1} + ${num2} = ?`, token: id };
 }
 
 function normalizeDigits(str) {
@@ -149,34 +156,26 @@ function isValidPhone(phone) {
 }
 
 async function verifyCaptcha(env, token, userAnswer) {
-  if (!token || !userAnswer) return false;
   try {
+    const secret = env.CAPTCHA_SECRET;
+    if (!secret) return false;
+    if (!token || !userAnswer) return false;
+    const id = String(token).trim();
+    // Only the current server-side challenge format is accepted; legacy or
+    // malformed tokens fail closed.
+    if (!/^[a-f0-9]{64}$/.test(id)) return false;
     const normAns = normalizeDigits(userAnswer).trim();
     if (!/^\d+$/.test(normAns)) return false;
-    const decoded = atob(token);
-    const parts = decoded.split(":");
-    if (parts.length === 2) {
-      const [num1Str, num2Str] = parts[0].split("+");
-      if (num1Str && num2Str) {
-        return parseInt(normAns, 10) === (parseInt(num1Str, 10) + parseInt(num2Str, 10));
-      }
-    }
-    if (parts.length === 3) {
-      const [correctAnswer, timestamp, sig] = parts;
-      let issuedAt = Number(timestamp);
-      // Accept both millisecond and second timestamps for compatibility with
-      // tokens created by older deployments, while allowing enough time for a
-      // user to complete a long blood-request form.
-      if (issuedAt > 0 && issuedAt < 10_000_000_000) issuedAt *= 1000;
-      const timeDiff = Date.now() - issuedAt;
-      if (!Number.isFinite(timeDiff) || timeDiff < -60_000 || timeDiff > 30 * 60 * 1000) return false;
-      const secret = env.CAPTCHA_SECRET || DEFAULT_CAPTCHA_SECRET;
-      if (!secret) return false;
-      const expectedSig = await sha256Hex(`${correctAnswer}:${timestamp}:${secret}`);
-      if (sig !== expectedSig) return false;
-      return normAns === correctAnswer.trim();
-    }
-    return true;
+    await ensureCaptchaTable(env);
+    // Atomically consume the challenge: single-use even under parallel submits.
+    const claim = await env.DB.prepare(
+      "UPDATE captcha_challenges SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL AND expires_at > datetime('now')"
+    ).bind(id).run();
+    if (!(claim?.meta?.changes > 0)) return false;
+    const row = await env.DB.prepare("SELECT answer_hash FROM captcha_challenges WHERE id = ?").bind(id).first();
+    if (!row) return false;
+    const expected = await sha256Hex(`${id}:${normAns}:${secret}`);
+    return expected === row.answer_hash;
   } catch (e) {
     return false;
   }
@@ -319,7 +318,7 @@ async function retryPendingTelegramDeliveries(env) {
           (CASE WHEN district = ? AND thana = ? AND ? != '' THEN 1 WHEN district = ? THEN 2 ELSE 3 END) AS proximity_tier
         FROM donors
         WHERE REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '')
-          AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)
+          AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)
         ORDER BY proximity_tier ASC, id DESC LIMIT 15
       `).bind(requestData.district, requestData.thana || '', requestData.thana || '', requestData.district, requestData.blood_group).all();
       await sendTelegramAlert(env, requestData, donors || []);
@@ -327,6 +326,17 @@ async function retryPendingTelegramDeliveries(env) {
   } catch (error) {
     console.error('Telegram retry sweep failed:', String(error?.message || error).slice(0, 250));
   }
+}
+
+function sqliteExpiry(days) {
+  return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString().slice(0, 19).replace('T', ' ');
+}
+
+function sessionNotExpired(expiresAt) {
+  if (!expiresAt) return false;
+  const raw = String(expiresAt).trim();
+  const parsed = Date.parse(raw.includes('T') ? raw : raw.replace(' ', 'T') + 'Z');
+  return Number.isFinite(parsed) && parsed > Date.now();
 }
 
 async function getAuthenticatedAdmin(request, env) {
@@ -340,43 +350,56 @@ async function getAuthenticatedAdmin(request, env) {
       const match = cookie.match(/brybdpf_session=([a-f0-9\-]+)/i);
       if (match) token = match[1];
     }
-
     if (!token) return null;
 
     try {
       const s = await env.DB.prepare(
-        "SELECT admin_email, expires_at FROM sessions WHERE token = ? AND expires_at > datetime('now')"
+        "SELECT admin_email, expires_at FROM sessions WHERE token = ?"
       ).bind(token).first();
       if (s) {
+        if (!sessionNotExpired(s.expires_at)) {
+          await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run().catch(() => {});
+          return null;
+        }
         const admin = await env.DB.prepare(
           "SELECT id, email, role FROM admins WHERE LOWER(email) = LOWER(?)"
         ).bind(s.admin_email).first();
-        if (admin) {
-          admin.admin_email = admin.email;
-          return admin;
+        if (!admin) {
+          // Session belongs to a removed admin: revoke it, never synthesize access.
+          await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run().catch(() => {});
+          await env.DB.prepare("DELETE FROM admin_sessions WHERE token = ?").bind(token).run().catch(() => {});
+          return null;
         }
-        return { id: 1, email: s.admin_email, admin_email: s.admin_email, role: "superadmin" };
+        admin.admin_email = admin.email;
+        return admin;
       }
     } catch(e) {}
 
     try {
       const s2 = await env.DB.prepare(
-        "SELECT * FROM admin_sessions WHERE token = ? AND expires_at > datetime('now')"
+        "SELECT * FROM admin_sessions WHERE token = ?"
       ).bind(token).first();
       if (s2) {
+        if (!sessionNotExpired(s2.expires_at)) {
+          await env.DB.prepare("DELETE FROM admin_sessions WHERE token = ?").bind(token).run().catch(() => {});
+          return null;
+        }
         const admin = await env.DB.prepare(
           "SELECT id, email, role FROM admins WHERE id = ?"
         ).bind(s2.admin_id || s2.user_id).first();
-        if (admin) {
-          admin.admin_email = admin.email;
-          return admin;
+        if (!admin) {
+          await env.DB.prepare("DELETE FROM admin_sessions WHERE token = ?").bind(token).run().catch(() => {});
+          await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run().catch(() => {});
+          return null;
         }
+        admin.admin_email = admin.email;
+        return admin;
       }
     } catch(e) {}
 
     return null;
   } catch (err) {
-    console.error("Auth admin error:", err);
+    console.error("Auth admin error:", String(err?.message || err).slice(0, 200));
     return null;
   }
 }
@@ -395,12 +418,16 @@ async function ensureOptionalFields(env) {
         if (!message.includes('duplicate column') && !message.includes('already exists')) throw error;
       }
     };
-    optionalFieldsReady = Promise.all([
-      addColumn("ALTER TABLE donors ADD COLUMN current_address TEXT NOT NULL DEFAULT ''"),
-      addColumn("ALTER TABLE blood_requests ADD COLUMN hemoglobin TEXT"),
-      addColumn("ALTER TABLE blood_requests ADD COLUMN hemoglobin_unknown INTEGER NOT NULL DEFAULT 0"),
-      addColumn("ALTER TABLE blood_requests ADD COLUMN requester_current_address TEXT")
-    ]).catch(error => { optionalFieldsReady = null; throw error; });
+    optionalFieldsReady = (async () => {
+      await addColumn("ALTER TABLE donors ADD COLUMN current_address TEXT NOT NULL DEFAULT ''");
+      await addColumn("ALTER TABLE blood_requests ADD COLUMN hemoglobin TEXT");
+      await addColumn("ALTER TABLE blood_requests ADD COLUMN hemoglobin_unknown INTEGER NOT NULL DEFAULT 0");
+      await addColumn("ALTER TABLE blood_requests ADD COLUMN requester_current_address TEXT");
+      await addColumn("ALTER TABLE donors ADD COLUMN deleted_at TEXT");
+      await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_rate_limits_key_created ON rate_limits(key, created_at)").run();
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS captcha_challenges (id TEXT PRIMARY KEY, answer_hash TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT, created_at TEXT DEFAULT (datetime('now')))").run();
+      await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_captcha_expires ON captcha_challenges(expires_at)").run();
+    })().catch(error => { optionalFieldsReady = null; throw error; });
   }
   return optionalFieldsReady;
 }
@@ -428,16 +455,22 @@ async function recordTelegramAudit(env, adminUid, action, entityType = null, ent
   }
 }
 
-async function isRateLimited(env, key, limit, windowMinutes) {
-  const cutoff = new Date(Date.now() - windowMinutes * 60 * 1000).toISOString();
-  const row = await env.DB.prepare("SELECT COUNT(*) AS count FROM rate_limits WHERE key = ? AND created_at > ?").bind(key, cutoff).first();
+async function isRateLimited(env, key, limit, windowMinutes, record = true) {
+  // Cutoff and created_at must share the SQLite datetime format; comparing an
+  // ISO cutoff against SQLite timestamps silently counted nothing.
+  const row = await env.DB.prepare(
+    "SELECT COUNT(*) AS count FROM rate_limits WHERE key = ? AND created_at > datetime('now', '-' || ? || ' minutes')"
+  ).bind(key, windowMinutes).first();
   if ((row?.count || 0) >= limit) return true;
+  if (record) await recordRateLimit(env, key);
+  return false;
+}
+
+async function recordRateLimit(env, key) {
   await env.DB.prepare("INSERT INTO rate_limits (key, created_at) VALUES (?, datetime('now'))").bind(key).run();
-  // Keep the limiter table bounded without adding a scheduled job or affecting normal requests.
   if (Math.random() < 0.01) {
     await env.DB.prepare("DELETE FROM rate_limits WHERE created_at < datetime('now', '-2 hours')").run().catch(() => {});
   }
-  return false;
 }
 
 function escapeHtml(str) {
@@ -622,7 +655,7 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
 
     const renderStats = async (targetChatId, targetMsgId, isCb) => {
       const [donorsRes, availRes, reqRes, pendingRes] = await Promise.all([
-        env.DB.prepare("SELECT count(*) as count FROM donors").first(),
+        env.DB.prepare("SELECT count(*) as count FROM donors WHERE deleted_at IS NULL").first(),
         env.DB.prepare("SELECT count(*) as count FROM donors WHERE (is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1").first(),
         env.DB.prepare("SELECT count(*) as count FROM blood_requests").first(),
         env.DB.prepare("SELECT count(*) as count FROM blood_requests WHERE LOWER(status) IN ('pending', 'matched')").first()
@@ -779,7 +812,7 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
       const safePage = Math.max(1, Number(page) || 1);
       const limit = 8;
       const offset = (safePage - 1) * limit;
-      const where = "REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '') AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)";
+      const where = "REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '') AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)";
       const [countRow, donorRows] = await Promise.all([
         env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${where}`).bind(req.blood_group).first(),
         env.DB.prepare(`SELECT name, blood_group, phone, area, thana, district, current_address, total_donations FROM donors WHERE ${where} ORDER BY CASE WHEN district = ? THEN 0 ELSE 1 END, id DESC LIMIT ? OFFSET ?`).bind(req.blood_group, req.district, limit, offset).all()
@@ -935,7 +968,7 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
         const page = marker >= 0 ? Math.max(1, Number(groupData.slice(marker + 3)) || 1) : 1;
         const limit = 10;
         const offset = (page - 1) * limit;
-        const where = "REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '') AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)";
+        const where = "REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '') AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)";
         const [countRow, donorRows] = await Promise.all([
           env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${where}`).bind(bg).first(),
         env.DB.prepare(`SELECT id, name, phone, district, area, thana, current_address, last_donation_date, total_donations FROM donors WHERE ${where} ORDER BY id DESC LIMIT ? OFFSET ?`).bind(bg, limit, offset).all()
@@ -996,7 +1029,7 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
       if (stateRow?.state === 'donor_search' && text && !text.startsWith('/')) {
         await env.DB.prepare("DELETE FROM bot_admin_states WHERE admin_uid = ?").bind(String(fromId)).run();
         const term = text.trim().slice(0, 80);
-        const { results } = await env.DB.prepare("SELECT name, blood_group, phone, district, area, thana, current_address, is_available FROM donors WHERE name LIKE ? OR phone LIKE ? OR district LIKE ? OR area LIKE ? OR current_address LIKE ? OR REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '') ORDER BY id DESC LIMIT 10").bind(`%${term}%`, `%${term}%`, `%${term}%`, `%${term}%`, `%${term}%`, term).all();
+        const { results } = await env.DB.prepare("SELECT name, blood_group, phone, district, area, thana, current_address, is_available FROM donors WHERE deleted_at IS NULL AND (name LIKE ? OR phone LIKE ? OR district LIKE ? OR area LIKE ? OR current_address LIKE ? OR REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '')) ORDER BY id DESC LIMIT 10").bind(`%${term}%`, `%${term}%`, `%${term}%`, `%${term}%`, `%${term}%`, term).all();
         const rows = results || [];
         const textOut = rows.length ? `🔍 <b>${escapeHtml(term)}</b>-এর জন্য ${rows.length} জন ডোনার:\n────────────────────\n` + rows.map((d, i) => `${formatTelegramDonor(d, i + 1, false)}\n🩸 গ্রুপ: <code>${escapeHtml(d.blood_group)}</code>`).join("\n\n") : `⚠️ <b>${escapeHtml(term)}</b>-এর জন্য কোনো ডোনার পাওয়া যায়নি।`;
         await tgSendMessage(token, chatId, textOut, [[{ text: "🔍 আবার সার্চ", callback_data: "cb:donor_search" }], [{ text: "🔙 মূল মেনু", callback_data: "cb:menu" }]]);
@@ -1118,7 +1151,8 @@ export async function onRequest(context) {
           await handleTelegramUpdate(update, env, ctx, url.origin);
           return json({ ok: true });
         } catch (e) {
-          return json({ ok: false, error: e.message }, 500);
+          console.error("Telegram webhook error:", String(e?.message || e).slice(0, 300));
+          return json({ ok: false, error: "webhook processing failed" }, 500);
         }
       }
 
@@ -1176,7 +1210,7 @@ export async function onRequest(context) {
           if (edgeCachedStats) return edgeCachedStats;
         }
         const [donorsRes, availRes, reqRes, distRes, pendingRes, completedRes] = await Promise.all([
-          env.DB.prepare("SELECT count(*) as count FROM donors").first(),
+          env.DB.prepare("SELECT count(*) as count FROM donors WHERE deleted_at IS NULL").first(),
           env.DB.prepare("SELECT count(*) as count FROM donors WHERE (is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1").first(),
           env.DB.prepare("SELECT count(*) as count FROM blood_requests").first(),
           env.DB.prepare("SELECT count(DISTINCT district) as count FROM donors WHERE TRIM(district) != ''").first(),
@@ -1389,7 +1423,7 @@ export async function onRequest(context) {
                 ELSE 3
               END) as proximity_tier
             FROM donors 
-            WHERE REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '') AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)
+            WHERE REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '') AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)
             ORDER BY proximity_tier ASC, id DESC LIMIT 15
           `).bind(reqDist, reqThana, reqThana, reqDist, blood_group.trim().toUpperCase()).all();
 
@@ -1447,7 +1481,7 @@ export async function onRequest(context) {
         ).bind(email.trim().toLowerCase(), hash, salt).run();
 
         const token = crypto.randomUUID().replace(/-/g, "");
-        const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+        const expiresAt = sqliteExpiry(7);
         await env.DB.prepare(
           "INSERT INTO sessions (token, admin_email, expires_at) VALUES (?, ?, ?)"
         ).bind(token, email.trim().toLowerCase(), expiresAt).run();
@@ -1470,8 +1504,8 @@ export async function onRequest(context) {
         }
 
         try {
-          const ipLimited = await isRateLimited(env, `admin-login:ip:${getClientIP(request)}`, 10, 15);
-          const accountLimited = await isRateLimited(env, `admin-login:account:${emailOrUser.toLowerCase()}`, 5, 15);
+          const ipLimited = await isRateLimited(env, `admin-login:ip:${getClientIP(request)}`, 10, 15, false);
+          const accountLimited = await isRateLimited(env, `admin-login:account:${emailOrUser.toLowerCase()}`, 5, 15, false);
           if (ipLimited || accountLimited) {
             return json({ error: "অনেকবার লগইন চেষ্টা করা হয়েছে। ১৫ মিনিট পরে আবার চেষ্টা করুন।", code: "LOGIN_RATE_LIMITED" }, 429);
           }
@@ -1479,17 +1513,13 @@ export async function onRequest(context) {
           console.error("Admin login rate-limit check failed:", rateLimitError);
         }
 
-        let user = await env.DB.prepare(
+        const user = await env.DB.prepare(
           "SELECT * FROM admins WHERE LOWER(email) = LOWER(?)"
         ).bind(emailOrUser).first();
 
         if (!user) {
-          user = await env.DB.prepare(
-            "SELECT * FROM admin_users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)"
-          ).bind(emailOrUser, emailOrUser).first();
-        }
-
-        if (!user) {
+          await recordRateLimit(env, `admin-login:ip:${getClientIP(request)}`).catch(() => {});
+          await recordRateLimit(env, `admin-login:account:${emailOrUser.toLowerCase()}`).catch(() => {});
           return json({ error: "ইমেইল বা পাসওয়ার্ড সঠিক নয়।" }, 401);
         }
 
@@ -1510,11 +1540,13 @@ export async function onRequest(context) {
         }
 
         if (!isMatch) {
+          await recordRateLimit(env, `admin-login:ip:${getClientIP(request)}`).catch(() => {});
+          await recordRateLimit(env, `admin-login:account:${emailOrUser.toLowerCase()}`).catch(() => {});
           return json({ error: "ইমেইল বা পাসওয়ার্ড সঠিক নয়।" }, 401);
         }
 
         const token = crypto.randomUUID().replace(/-/g, "");
-        const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+        const expiresAt = sqliteExpiry(7);
 
         try {
           await env.DB.prepare(
@@ -1570,7 +1602,7 @@ export async function onRequest(context) {
 
         if (path === "/api/admin/data" && method === "GET") {
           const [donorsRes, availRes, reqRes, pendingRes, completedRes] = await Promise.all([
-            env.DB.prepare("SELECT count(*) as count FROM donors").first(),
+            env.DB.prepare("SELECT count(*) as count FROM donors WHERE deleted_at IS NULL").first(),
             env.DB.prepare("SELECT count(*) as count FROM donors WHERE (is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1").first(),
             env.DB.prepare("SELECT count(*) as count FROM blood_requests").first(),
             env.DB.prepare("SELECT count(*) as count FROM blood_requests WHERE LOWER(status) IN ('pending', 'matched')").first(),
@@ -1580,7 +1612,7 @@ export async function onRequest(context) {
             "SELECT * FROM blood_requests ORDER BY id DESC LIMIT 10"
           ).all();
           const { results: recentDonors } = await env.DB.prepare(
-            "SELECT * FROM donors ORDER BY id DESC LIMIT 10"
+            "SELECT * FROM donors WHERE deleted_at IS NULL ORDER BY id DESC LIMIT 10"
           ).all();
 
           const total_donors = donorsRes ? donorsRes.count : 0;
@@ -1619,7 +1651,7 @@ export async function onRequest(context) {
           const dist = url.searchParams.get("district");
           const q = url.searchParams.get("search") || url.searchParams.get("q");
 
-          let query = "SELECT * FROM donors WHERE 1=1";
+          let query = "SELECT * FROM donors WHERE deleted_at IS NULL";
           const params = [];
 
           if (bg && bg !== "ALL") { query += " AND REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '')"; params.push(bg); }
@@ -1645,8 +1677,8 @@ export async function onRequest(context) {
         if (path.startsWith("/api/admin/donors/") && path.endsWith("/toggle") && method === "POST") {
           const donorId = path.split("/")[4];
           if (!/^\d+$/.test(donorId)) return json({ error: "অবৈধ ডোনার আইডি" }, 400);
-          const donor = await env.DB.prepare("SELECT is_available, is_active FROM donors WHERE id = ?").bind(donorId).first();
-          if (!donor) return json({ error: "ডোনার পাওয়া যায়নি" }, 404);
+          const donor = await env.DB.prepare("SELECT is_available, is_active, deleted_at FROM donors WHERE id = ?").bind(donorId).first();
+          if (!donor || donor.deleted_at) return json({ error: "ডোনার পাওয়া যায়নি" }, 404);
 
           const currentStatus = donor.is_active !== undefined ? donor.is_active : donor.is_available;
           const newStatus = currentStatus ? 0 : 1;
@@ -1660,11 +1692,14 @@ export async function onRequest(context) {
         if (path.startsWith("/api/admin/donors/") && method === "DELETE") {
           const donorId = path.split("/")[4];
           if (!/^\d+$/.test(donorId)) return json({ error: "অবৈধ ডোনার আইডি" }, 400);
-          const donor = await env.DB.prepare("SELECT id FROM donors WHERE id = ?").bind(donorId).first();
+          const donor = await env.DB.prepare("SELECT id, deleted_at FROM donors WHERE id = ?").bind(donorId).first();
           if (!donor) return json({ error: "ডোনার পাওয়া যায়নি" }, 404);
-          await env.DB.prepare("DELETE FROM donors WHERE id = ?").bind(donorId).run();
+          // Archive instead of deleting: donor data is never destroyed.
+          await env.DB.prepare(
+            "UPDATE donors SET is_active = 0, is_available = 0, deleted_at = COALESCE(deleted_at, datetime('now')), updated_at = CURRENT_TIMESTAMP WHERE id = ?"
+          ).bind(donorId).run();
           invalidatePublicStatsCache(url.origin, ctx);
-          return json({ success: true });
+          return json({ success: true, archived: true });
         }
 
         if (path === "/api/admin/requests" && method === "GET") {
@@ -1717,7 +1752,7 @@ export async function onRequest(context) {
           const page = Math.max(1, parseInt(url.searchParams.get("page") || "1", 10) || 1);
           const limit = Math.min(50, Math.max(1, parseInt(url.searchParams.get("limit") || "15", 10) || 15));
           const offset = (page - 1) * limit;
-          const where = "REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '') AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)";
+          const where = "REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '') AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)";
           const count = (await env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${where}`).bind(reqItem.blood_group.trim().toUpperCase()).first())?.c || 0;
           const { results: donors } = await env.DB.prepare(`
             SELECT id, name, blood_group, district, thana, area, current_address, phone, age, last_donation_date, total_donations,
@@ -1936,10 +1971,8 @@ export async function onRequest(context) {
       }
       return context.next();
     } catch (uncaughtError) {
-      return new Response("Application Error: " + (uncaughtError.stack || uncaughtError.message), {
-        status: 500,
-        headers: { "Content-Type": "text/plain; charset=utf-8" }
-      });
+      console.error("Uncaught application error:", String(uncaughtError?.stack || uncaughtError?.message || uncaughtError).slice(0, 500));
+      return json({ error: "সাময়িক সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।" }, 500);
     }
 
 }

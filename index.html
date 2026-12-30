@@ -279,7 +279,7 @@
             </div>
             <div class="w-full sm:w-44"><input type="hidden" id="captcha-token"><input type="number" id="captcha-answer" required placeholder="যোগফল লিখুন" class="w-full h-10 px-3 rounded-lg border border-slate-200 text-sm font-mono text-center outline-none focus:ring-2 focus:ring-crimson-500 bg-white"></div>
           </div>
-          <button type="submit" id="request-submit-btn" class="tap-target w-full py-4 rounded-2xl bg-gradient-to-r from-crimson-600 to-rose-600 hover:from-crimson-700 hover:to-rose-700 text-white font-bold text-base shadow-lg shadow-crimson-600/30 hover:shadow-xl transition flex items-center justify-center gap-2">জরুরি রিকোয়েস্ট সাবমিট করুন</button>
+          <button type="submit" id="request-submit-btn" disabled class="tap-target w-full py-4 rounded-2xl bg-gradient-to-r from-crimson-600 to-rose-600 hover:from-crimson-700 hover:to-rose-700 text-white font-bold text-base shadow-lg shadow-crimson-600/30 hover:shadow-xl transition flex items-center justify-center gap-2">জরুরি রিকোয়েস্ট সাবমিট করুন</button>
         </div>
       </form>
     </div>
@@ -440,12 +440,12 @@
             <button type="button" onclick="loadDonorCaptcha(true)" class="text-xs text-crimson-600 hover:underline">নতুন সংখ্যা</button>
           </div>
           <div class="flex items-center gap-3">
-            <span id="donor-captcha-question" class="bn-number text-sm font-bold text-slate-900 bg-white px-3 py-1.5 rounded-lg border border-slate-200 shadow-xs">৫ + ৩ = ?</span>
+            <span id="donor-captcha-question" class="bn-number text-sm font-bold text-slate-900 bg-white px-3 py-1.5 rounded-lg border border-slate-200 shadow-xs">লোড হচ্ছে...</span>
             <input type="hidden" id="donor-captcha-token">
             <input type="number" id="donor-captcha-answer" required placeholder="উত্তর লিখুন" class="w-32 h-10 px-3 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:ring-2 focus:ring-crimson-500">
           </div>
         </div>
-        <button type="submit" id="reg-submit-btn" class="tap-target w-full py-3.5 rounded-xl bg-crimson-600 hover:bg-crimson-700 text-white font-bold text-sm shadow transition">
+        <button type="submit" id="reg-submit-btn" disabled class="tap-target w-full py-3.5 rounded-xl bg-crimson-600 hover:bg-crimson-700 text-white font-bold text-sm shadow transition">
           ডোনার হিসেবে সংরক্ষণ করুন
         </button>
       </form>
@@ -712,38 +712,48 @@
 
     const captchaInflight = new Map();
     const captchaCache = new Map();
-    async function loadCaptchaFor(formKey, questionId, tokenId, answerId, fallback, force = false) {
+    function setCaptchaSubmitEnabled(submitId, enabled) {
+      const btn = document.getElementById(submitId);
+      if (btn) btn.disabled = !enabled;
+    }
+    async function loadCaptchaFor(formKey, questionId, tokenId, answerId, submitId, force = false) {
       const cached = captchaCache.get(formKey);
       if (!force && cached && Date.now() - cached.savedAt < 5 * 60 * 1000) {
         document.getElementById(questionId).textContent = cached.data.question;
         document.getElementById(tokenId).value = cached.data.token;
         document.getElementById(answerId).value = '';
+        setCaptchaSubmitEnabled(submitId, true);
         return cached.data;
       }
       if (captchaInflight.has(formKey) && !force) return captchaInflight.get(formKey);
-      if (force) {
-        captchaCache.delete(formKey);
-        document.getElementById(tokenId).value = '';
-        document.getElementById(answerId).value = '';
-        document.getElementById(questionId).textContent = 'নতুন ক্যাপচা লোড হচ্ছে...';
-      }
+      captchaCache.delete(formKey);
+      document.getElementById(tokenId).value = '';
+      document.getElementById(answerId).value = '';
+      document.getElementById(questionId).textContent = 'ক্যাপচা লোড হচ্ছে...';
+      setCaptchaSubmitEnabled(submitId, false);
       const promise = fetch(`/api/captcha?fresh=${Date.now()}`, { cache: 'no-store', headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' } })
         .then(async res => { if (!res.ok) throw new Error(`captcha-${res.status}`); return res.json(); })
         .then(data => {
+          if (!data || !data.question || !data.token) throw new Error('captcha-invalid');
           captchaCache.set(formKey, { savedAt: Date.now(), data });
           document.getElementById(questionId).textContent = data.question;
           document.getElementById(tokenId).value = data.token;
           document.getElementById(answerId).value = '';
+          setCaptchaSubmitEnabled(submitId, true);
           return data;
         })
-        .catch(() => { document.getElementById(questionId).textContent = fallback; return null; })
+        .catch(() => {
+          document.getElementById(tokenId).value = '';
+          document.getElementById(questionId).textContent = 'ক্যাপচা লোড হয়নি — "নতুন কোড" চেপে আবার চেষ্টা করুন';
+          setCaptchaSubmitEnabled(submitId, false);
+          return null;
+        })
         .finally(() => { if (captchaInflight.get(formKey) === promise) captchaInflight.delete(formKey); });
       captchaInflight.set(formKey, promise);
       return promise;
     }
-    // A user can explicitly request a new challenge; normal opens reuse a valid one.
-    function loadCaptcha(force = false) { return loadCaptchaFor('request', 'captcha-question', 'captcha-token', 'captcha-answer', '৩ + ৪ = ?', force); }
-    function loadDonorCaptcha(force = false) { return loadCaptchaFor('donor', 'donor-captcha-question', 'donor-captcha-token', 'donor-captcha-answer', '৫ + ৩ = ?', force); }
+    function loadCaptcha(force = false) { return loadCaptchaFor('request', 'captcha-question', 'captcha-token', 'captcha-answer', 'request-submit-btn', force); }
+    function loadDonorCaptcha(force = false) { return loadCaptchaFor('donor', 'donor-captcha-question', 'donor-captcha-token', 'donor-captcha-answer', 'reg-submit-btn', force); }
 
     function toggleHemoglobinField() {
       const input = document.getElementById('req-hemoglobin');
@@ -829,7 +839,7 @@
           throw new Error(text || `সার্ভার রেসপন্স প্রদানে ব্যর্থ হয়েছে (কোড: ${res.status})`);
         }
 
-        btn.disabled = false;
+        btn.disabled = true;
         btn.innerHTML = 'জরুরি রিকোয়েস্ট সাবমিট করুন';
 
         if (!res.ok) {
@@ -846,7 +856,7 @@
         loadCaptcha(true);
         loadStats(true);
       } catch (err) {
-        btn.disabled = false;
+        btn.disabled = true;
         btn.innerHTML = 'জরুরি রিকোয়েস্ট সাবমিট করুন';
         alertBox.className = 'hidden';
         showCustomDialog('warning', 'আবার চেষ্টা করুন', 'রিকোয়েস্টটি এখন সম্পন্ন করা যায়নি। আপনার তথ্য হারায়নি—কিছুক্ষণ পর আবার চেষ্টা করুন।');
@@ -920,13 +930,13 @@
         try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { error: 'তথ্য যাচাই করা যায়নি।' }; }
       } catch (err) {
         console.warn('Donor registration retried:', err);
-        btn.disabled = false;
+        btn.disabled = true;
         alertBox.className = 'hidden';
         loadDonorCaptcha(true);
         showCustomDialog('warning', 'আবার চেষ্টা করুন', 'সংযোগ সাময়িকভাবে ধীর ছিল। আপনার তথ্য হারায়নি—একটু পর আবার চেষ্টা করুন।');
         return;
       }
-      btn.disabled = false;
+      btn.disabled = true;
       if (!res.ok) {
         alertBox.className = 'hidden';
         try {
