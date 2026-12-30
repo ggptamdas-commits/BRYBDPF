@@ -2,7 +2,10 @@
 # dashboard remain the source of truth for deploys; this file is for local
 # `wrangler pages dev` and manual emergency deploys only.
 name = "brybdpf"
-pages_build_output_dir = "."
+pages_build_output_dir = "dist"
+
+[build]
+command = "npm run build"
 compatibility_date = "2024-09-01"
 compatibility_flags = ["nodejs_compat"]
 
