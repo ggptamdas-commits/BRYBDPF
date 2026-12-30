@@ -821,7 +821,7 @@ function escapeHtml(str) {
 const TG_DIVIDER = "━━━━━━━━━━━━━━━━━━━━";
 const TG_SITE_URL = "https://brybdpf.pages.dev";
 function tgHeader(icon, title, subtitle = "") {
-  return `${icon} <b>${title}</b>\n<i>🩸 BRYBDPF — রংপুর ও ঢাকা ব্লাড নেটওয়ার্ক</i>` +
+  return `${icon} <b>${title}</b>\n<i>🩸 BRYBDPF ব্লাড নেটওয়ার্ক</i>` +
     (subtitle ? `\n${subtitle}` : "") + `\n${TG_DIVIDER}`;
 }
 function tgBnNum(value) {
@@ -842,7 +842,9 @@ function truncateTelegramText(value, max = 180) {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-// TG-UI-V2-BEGIN — compact formatters: minimal text, max 2 lines per donor.
+// TG-UI-V3-BEGIN — boxed items: each field on its own short line so
+// nothing wraps awkwardly on a phone. <blockquote> is supported by
+// the Bot API HTML parse mode; blockquotes cannot nest.
 function tgShortDate(value) {
   const text = String(value || '').trim();
   let m = text.match(/(\d{4})-(\d{2})-(\d{2})/);
@@ -856,27 +858,42 @@ function tgWaLink(phone) {
   const wa = clean.startsWith('88') ? clean : (clean.startsWith('0') ? `88${clean}` : clean);
   return { clean, url: `https://wa.me/${wa}` };
 }
-// One donor = 2 lines. Blood group always shown (norm first, legacy fallback).
+// Thana + district only: strip "(village …)" parentheticals, comma
+// tails and duplicates, cap length so the line never wraps.
+function tgShortPlace(primary, district, max = 28) {
+  const clean = v => String(v || '').replace(/\([^)]*\)/g, ' ').split(',')[0].replace(/\s+/g, ' ').trim();
+  const parts = [clean(primary), clean(district)].filter(Boolean)
+    .filter((v, i, a) => a.indexOf(v) === i && !a.some((o, j) => j !== i && o.includes(v)));
+  return truncateTelegramText(parts.join(', ') || 'এলাকা নেই', max);
+}
+function tgBox(lines) {
+  return `<blockquote>${lines.filter(Boolean).join("\n")}</blockquote>`;
+}
+// One donor = one box, 3 short lines. Group always shown.
 function formatTelegramDonor(donor, index = null, proximity = true, recipientGroup = null) {
   const { clean, url } = tgWaLink(donor.phone);
   const group = normalizeBloodGroup(donor.blood_group_norm || donor.blood_group) || '—';
   const compatible = recipientGroup && group !== '—' && group !== normalizeBloodGroup(recipientGroup);
   const donations = Number(donor.total_donations) || 0;
-  const place = [donor.area || donor.thana, donor.district].filter(Boolean)
-    .filter((v, i, a) => a.indexOf(v) === i).join(', ');
   const number = index === null ? '' : `${tgBnNum(index)}. `;
-  return `${number}<b>${escapeHtml(truncateTelegramText(donor.name || 'নাম নেই', 40))}</b> — ${compatible ? '🔄' : '🩸'} <b>${escapeHtml(group)}</b>${donations > 0 ? ` ⭐${tgBnNum(donations)} বার` : ''}` +
-    `\n   📍 ${escapeHtml(truncateTelegramText(place || 'এলাকা নেই', 40))} • 📞 <code>${escapeHtml(donor.phone || clean || 'নম্বর নেই')}</code> • <a href="${url}">WhatsApp</a>`;
+  return tgBox([
+    `${number}<b>${escapeHtml(truncateTelegramText(donor.name || 'নাম নেই', 24))}</b> — ${compatible ? '🔄' : '🩸'} <b>${escapeHtml(group)}</b>${donations > 0 ? ` ⭐${tgBnNum(donations)} বার` : ''}`,
+    `📍 ${escapeHtml(tgShortPlace(donor.thana || donor.area, donor.district))}`,
+    `📞 <code>${escapeHtml(donor.phone || clean || 'নম্বর নেই')}</code> • <a href="${url}">WhatsApp</a>`
+  ]);
 }
-// One pending request = 1 line.
+// One pending request = one box, 2 short lines.
 function tgPendingLine(r) {
   const urgent = String(r.urgency || 'urgent').toLowerCase() === 'urgent' ? '🚨 ' : '';
-  return `${urgent}<b>#${r.id}</b> 🩸 <b>${escapeHtml(normalizeBloodGroup(r.blood_group_norm || r.blood_group) || '—')}</b> • ${tgBnNum(r.units || 1)} ব্যাগ • ${escapeHtml(truncateTelegramText(r.district || r.location || '', 24))} • ⏰ ${tgShortDate(r.needed_by)}`;
+  return tgBox([
+    `${urgent}<b>#${r.id}</b> • 🩸 <b>${escapeHtml(normalizeBloodGroup(r.blood_group_norm || r.blood_group) || '—')}</b> • ${tgBnNum(r.units || 1)} ব্যাগ`,
+    `📍 ${escapeHtml(tgShortPlace(r.district || r.location, '', 18))} • ⏰ ${tgShortDate(r.needed_by)}`
+  ]);
 }
 function tgPendingView(rows, page, total) {
   const totalPages = Math.max(1, Math.ceil(total / 5));
   const safePage = Math.min(Math.max(1, page), totalPages);
-  const text = tgHeader("📋", "Pending আবেদন", total ? `<i>মোট ${tgBnNum(total)}টি • পৃষ্ঠা ${tgBnNum(safePage)}/${tgBnNum(totalPages)} • জরুরি আগে</i>` : "") + "\n" +
+  const text = tgHeader("📋", "Pending আবেদন", total ? `<i>মোট ${tgBnNum(total)}টি • পৃষ্ঠা ${tgBnNum(safePage)}/${tgBnNum(totalPages)}</i>` : "") + "\n" +
     (rows.length ? rows.map(tgPendingLine).join("\n") : "🎉 <b>কোনো Pending আবেদন নেই।</b>");
   const kb = rows.map(r => [{ text: `🧾 #${r.id} ${normalizeBloodGroup(r.blood_group_norm || r.blood_group) || ''} ${truncateTelegramText(r.district || '', 18)}`.trim(), callback_data: `cb:req:${r.id}:details` }]);
   const nav = [];
@@ -890,15 +907,15 @@ function tgAlertText(requestData, matchedDonors) {
   const donors = matchedDonors || [];
   const shown = donors.slice(0, 3);
   const { url } = tgWaLink(requestData.contact_phone);
-  const loc = String(requestData.location || '').trim();
-  const place = loc && requestData.district && !loc.includes(requestData.district) ? `${loc}, ${requestData.district}` : (loc || requestData.district || '');
-  let text = `🚨 <b>জরুরি রক্ত প্রয়োজন • #${requestData.id}</b>\n` +
-    `🩸 <b>${escapeHtml(normalizeBloodGroup(requestData.blood_group) || '—')}</b> • ${tgBnNum(requestData.units || 1)} ব্যাগ • ${escapeHtml(truncateTelegramText(requestData.district || '', 24))}\n` +
-    `⏰ ${escapeHtml(truncateTelegramText(requestData.needed_by || '', 40))}\n` +
-    `🏥 ${escapeHtml(truncateTelegramText(place || 'স্থান নেই', 60))}\n` +
-    `📞 <code>${escapeHtml(requestData.contact_phone || 'নম্বর নেই')}</code> • <a href="${url}">WhatsApp</a>\n`;
+  let text = `🚨 <b>জরুরি রক্ত প্রয়োজন • #${requestData.id}</b>\n` + tgBox([
+    `🩸 <b>${escapeHtml(normalizeBloodGroup(requestData.blood_group) || '—')}</b> • ${tgBnNum(requestData.units || 1)} ব্যাগ`,
+    `📍 ${escapeHtml(tgShortPlace(requestData.district, '', 18))}`,
+    `⏰ ${escapeHtml(truncateTelegramText(requestData.needed_by || 'সময় নেই', 28))}`,
+    `🏥 ${escapeHtml(tgShortPlace(requestData.location, '', 28))}`,
+    `📞 <code>${escapeHtml(requestData.contact_phone || 'নম্বর নেই')}</code> • <a href="${url}">WhatsApp</a>`
+  ]) + "\n";
   if (shown.length) {
-    text += `✅ <b>প্রস্তুত ডোনার ${tgBnNum(donors.length)} জন</b> — শীর্ষ ${tgBnNum(shown.length)}:\n` +
+    text += `✅ <b>প্রস্তুত ডোনার ${tgBnNum(donors.length)} জন</b>\n` +
       shown.map((d, i) => formatTelegramDonor(d, i + 1, false, requestData.blood_group)).join("\n");
   } else {
     text += "⚠️ <b>এখনো প্রস্তুত ডোনার পাওয়া যায়নি।</b>";
@@ -909,7 +926,7 @@ function tgAlertText(requestData, matchedDonors) {
   ];
   return { text, kb };
 }
-// TG-UI-V2-END
+// TG-UI-V3-END
 function escapeXml(str) {
   return String(str ?? '').replace(/[<>&'\"]/g, ch => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[ch]));
 }
@@ -1147,18 +1164,21 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
       if (!req) return tgSendOrEdit(token, targetChatId, targetMsgId, tgHeader('❌', 'আবেদনটি পাওয়া যায়নি') + '\n<i>হয়তো এটি মুছে গেছে বা নম্বরটি ভুল।</i>', [[{ text: '📋 Pending আবেদন', callback_data: 'cb:pending' }], tgBackRow()], isCb);
       const claim = await env.DB.prepare("SELECT admin_uid, claimed_at FROM telegram_request_claims WHERE request_id = ?").bind(requestId).first();
       const status = String(req.status || 'Pending');
-      const locationParts = [req.hospital_name, req.location, req.thana, req.district].filter(Boolean).map(value => String(value).trim()).filter((value, i, values) => values.indexOf(value) === i);
-      const location = locationParts.map(escapeHtml).join(', ');
       const reqPhoneClean = String(req.contact_phone || '').replace(/[^0-9]/g, '');
       const reqWa = `https://wa.me/${reqPhoneClean.startsWith('88') ? reqPhoneClean : '88' + reqPhoneClean}`;
-      const text = tgHeader("🧾", `আবেদন #${req.id}`) + `\n` +
-        `🩸 <b>${escapeHtml(normalizeBloodGroup(req.blood_group) || '—')}</b> • ${tgBnNum(req.units || 1)} ব্যাগ • ${tgUrgencyBn(req.urgency)}\n` +
-        `📌 ${tgStatusBn(status)} • 🙋 ${claim ? 'দায়িত্ব নেওয়া হয়েছে' : 'দায়িত্ব নেওয়া হয়নি'}\n${TG_DIVIDER}\n` +
-        `👤 রোগী: <b>${escapeHtml(req.patient_name || 'নাম নেই')}</b>\n` +
-        `💁 সমস্যা: ${escapeHtml(truncateTelegramText(req.note || 'উল্লেখ নেই', 120))}\n` +
-        `🏥 ${location || 'স্থান নেই'}\n` +
-        `⏰ ${escapeHtml(req.needed_by || 'সময় নেই')} • 🧪 Hb: ${req.hemoglobin_unknown ? 'জানা নেই' : escapeHtml(req.hemoglobin || 'তথ্য নেই')}\n${TG_DIVIDER}\n` +
-        `☎️ ${escapeHtml(req.requester_name || 'স্বজন')} • 📞 <code>${escapeHtml(req.contact_phone || 'নম্বর নেই')}</code>`;
+      const text = tgHeader("🧾", `আবেদন #${req.id}`) + "\n" + tgBox([
+        `🩸 গ্রুপ: <b>${escapeHtml(normalizeBloodGroup(req.blood_group) || '—')}</b>`,
+        `💉 ব্যাগ: ${tgBnNum(req.units || 1)} • ${tgUrgencyBn(req.urgency)}`,
+        `📌 অবস্থা: ${tgStatusBn(status)}`,
+        `🙋 ${claim ? 'দায়িত্ব নেওয়া হয়েছে' : 'দায়িত্ব নেওয়া হয়নি'}`,
+        `👤 রোগী: <b>${escapeHtml(truncateTelegramText(req.patient_name || 'নাম নেই', 24))}</b>`,
+        `💁 সমস্যা: ${escapeHtml(truncateTelegramText(req.note || 'উল্লেখ নেই', 24))}`,
+        `🏥 ${escapeHtml(tgShortPlace(req.hospital_name || req.location, req.district))}`,
+        `⏰ ${escapeHtml(truncateTelegramText(req.needed_by || 'সময় নেই', 28))}`,
+        `🧪 Hb: ${req.hemoglobin_unknown ? 'জানা নেই' : escapeHtml(req.hemoglobin || 'তথ্য নেই')}`,
+        `☎️ ${escapeHtml(truncateTelegramText(req.requester_name || 'স্বজন', 24))}`,
+        `📞 <code>${escapeHtml(req.contact_phone || 'নম্বর নেই')}</code> • <a href="${reqWa}">WhatsApp</a>`
+      ]);
       const kb = [
         [{ text: '💬 WhatsApp', url: reqWa }, { text: '🩸 ম্যাচিং ডোনার', callback_data: `cb:req:${req.id}:view` }],
         claim?.admin_uid === String(adminUid) ? [{ text: '🔓 দায়িত্ব ছাড়ুন', callback_data: `cb:req:${req.id}:unclaim` }] : [{ text: claim ? '👤 অন্য Admin দায়িত্বে' : '🙋 দায়িত্ব নিন', callback_data: `cb:req:${req.id}:claim` }],
