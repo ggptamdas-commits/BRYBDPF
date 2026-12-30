@@ -687,6 +687,7 @@
       const district = document.getElementById('requestDistrictFilter')?.value || 'ALL';
       const tbody = document.getElementById('requestsTableBody');
       tbody.innerHTML = '<tr><td colspan="6" class="text-center py-8 text-gray-400"><i class="fa-solid fa-spinner fa-spin text-xl text-red-500"></i></td></tr>';
+      document.getElementById('requestsCards').innerHTML = '<p class="text-center py-8 text-gray-400 text-sm">লোড হচ্ছে…</p>';
 
       try {
         const requestsUrl = `/api/admin/requests?page=${page}&limit=10&status=${encodeURIComponent(status)}&search=${encodeURIComponent(search)}&district=${encodeURIComponent(district)}`;
@@ -695,19 +696,6 @@
         if (!data.requests || data.requests.length === 0) {
           document.getElementById('requestsCards').innerHTML = '<p class="text-center py-8 text-gray-400 text-sm">কোনো রিকোয়েস্ট পাওয়া যায়নি।</p>';
           tbody.innerHTML = '<tr><td colspan="6" class="text-center py-8 text-gray-400">বিগত ১০ দিনে কোনো রিকোয়েস্ট পাওয়া যায়নি।</td></tr>';
-          document.getElementById('requestsCards').innerHTML = data.requests.map(r => `
-          <div class="p-4 space-y-1.5 text-sm">
-            <div class="flex items-center justify-between gap-2"><b class="text-gray-900">#${r.id} ${escapeHtml(r.patient_name)}</b><span class="bg-red-100 text-red-700 px-2 py-0.5 rounded font-black text-xs">${escapeHtml(r.blood_group)} · ${parseInt(r.units,10)||1} ব্যাগ</span></div>
-            <div class="text-xs text-gray-600">${escapeHtml(r.hospital_name)} · ${escapeHtml(r.district)}, ${escapeHtml(r.location)}</div>
-            <div class="text-xs text-gray-600">${escapeHtml(r.requester_name || 'স্বজন')} · <a class="text-blue-600 font-semibold" href="tel:${escapeHtml(r.contact_phone)}">${escapeHtml(r.contact_phone)}</a></div>
-            <div class="text-xs text-gray-500">প্রয়োজন: ${escapeHtml(r.needed_by)}</div>
-            <div class="flex items-center gap-2 pt-1">
-              <select data-prev="${r.status}" onchange="updateRequestStatus(${r.id}, this.value, this)" class="text-xs font-bold px-2 py-2 rounded-lg border focus:outline-none cursor-pointer flex-1">
-                ${['Pending','Matched','Fulfilled','Closed'].map(st => `<option value="${st}" ${r.status===st?'selected':''}>${st}</option>`).join('')}
-              </select>
-              <button onclick="matchDonors(${r.id})" class="px-3 py-2 bg-red-50 text-red-600 font-bold rounded-xl text-xs border border-red-200">ম্যাচিং ডোনার</button>
-            </div>
-          </div>`).join('');
         document.getElementById('reqPaginationInfo').textContent = 'পৃষ্ঠা ০ এর ০';
           document.getElementById('reqPrevBtn').disabled = true;
           document.getElementById('reqNextBtn').disabled = true;
@@ -776,12 +764,26 @@
           `;
         }).join('');
 
+        document.getElementById('requestsCards').innerHTML = data.requests.map(r => `
+          <div class="p-4 space-y-1.5 text-sm">
+            <div class="flex items-center justify-between gap-2"><b class="text-gray-900">#${r.id} ${escapeHtml(r.patient_name)}</b><span class="bg-red-100 text-red-700 px-2 py-0.5 rounded font-black text-xs">${escapeHtml(r.blood_group)} · ${parseInt(r.units,10)||1} ব্যাগ</span></div>
+            <div class="text-xs text-gray-600">${escapeHtml(r.hospital_name)} · ${escapeHtml(r.district)}, ${escapeHtml(r.location)}</div>
+            <div class="text-xs text-gray-600">${escapeHtml(r.requester_name || 'স্বজন')} · <a class="text-blue-600 font-semibold" href="tel:${escapeHtml(r.contact_phone)}">${escapeHtml(r.contact_phone)}</a></div>
+            <div class="text-xs text-gray-500">প্রয়োজন: ${escapeHtml(r.needed_by)}</div>
+            <div class="flex items-center gap-2 pt-1">
+              <select data-prev="${r.status}" onchange="updateRequestStatus(${r.id}, this.value, this)" class="text-xs font-bold px-2 py-2 rounded-lg border focus:outline-none cursor-pointer flex-1">
+                ${['Pending','Matched','Fulfilled','Closed'].map(st => `<option value="${st}" ${r.status===st?'selected':''}>${st}</option>`).join('')}
+              </select>
+              <button onclick="matchDonors(${r.id})" class="px-3 py-2 bg-red-50 text-red-600 font-bold rounded-xl text-xs border border-red-200">ম্যাচিং ডোনার</button>
+            </div>
+          </div>`).join('');
         document.getElementById('reqPaginationInfo').textContent = `পৃষ্ঠা ${data.page} এর ${data.totalPages} (মোট ${data.total} টি)`;
         document.getElementById('reqPrevBtn').disabled = data.page <= 1;
         document.getElementById('reqNextBtn').disabled = data.page >= data.totalPages;
 
       } catch (err) {
         tbody.innerHTML = '<tr><td colspan="6" class="text-center py-8 text-red-500">ডাটা লোড করতে সমস্যা হয়েছে।</td></tr>';
+        document.getElementById('requestsCards').innerHTML = '<p class="text-center py-8 text-red-500 text-sm">ডাটা লোড করতে সমস্যা হয়েছে।</p>';
       }
     }
 
@@ -840,6 +842,7 @@
       const search = document.getElementById('donorSearchInput').value;
       const tbody = document.getElementById('donorsTableBody');
       tbody.innerHTML = '<tr><td colspan="7" class="text-center py-8 text-gray-400"><i class="fa-solid fa-spinner fa-spin text-xl text-red-500"></i></td></tr>';
+      document.getElementById('donorsCards').innerHTML = '<p class="text-center py-8 text-gray-400 text-sm">লোড হচ্ছে…</p>';
 
       try {
         const params = new URLSearchParams({ blood_group: bg || 'ALL', search, page: String(currentDonorPage), limit: '20' });
@@ -849,16 +852,6 @@
         if (!data.donors || data.donors.length === 0) {
           document.getElementById('donorsCards').innerHTML = '<p class="text-center py-8 text-gray-400 text-sm">কোনো ডোনার পাওয়া যায়নি।</p>';
           tbody.innerHTML = '<tr><td colspan="7" class="text-center py-8 text-gray-400">কোনো ডোনার পাওয়া যায়নি।</td></tr>';
-          document.getElementById('donorsCards').innerHTML = data.donors.map(d => `
-          <div class="p-4 space-y-1.5 text-sm">
-            <div class="flex items-center justify-between gap-2"><b class="text-gray-900">${escapeHtml(d.name)}</b><span class="bg-red-100 text-red-700 px-2 py-0.5 rounded font-black text-xs">${escapeHtml(d.blood_group)}</span></div>
-            <div class="text-xs text-gray-600"><a class="text-blue-600 font-semibold" href="tel:${escapeHtml(d.phone)}">${escapeHtml(d.phone)}</a> · ${escapeHtml(d.district)}, ${escapeHtml(d.area)}</div>
-            <div class="text-xs text-gray-500">সর্বশেষ দান: ${escapeHtml(d.last_donation_date || 'তথ্য নেই')} · মোট ${d.total_donations || 0} বার · ${d.is_available === 1 ? 'প্রস্তুত' : 'বিশ্রামে'}</div>
-            <div class="flex gap-2 pt-1">
-              <button onclick="toggleDonorStatus(${d.id})" class="flex-1 px-3 py-2 rounded-xl border text-xs font-bold ${d.is_available === 1 ? 'bg-amber-50 text-amber-600 border-amber-200' : 'bg-emerald-50 text-emerald-600 border-emerald-200'}">${d.is_available === 1 ? 'বিশ্রামে পাঠান' : 'প্রস্তুত করুন'}</button>
-              <button onclick="deleteDonor(${d.id}, this.dataset.name)" data-name="${escapeHtml(d.name)}" class="flex-1 px-3 py-2 rounded-xl border bg-red-50 text-red-600 border-red-200 text-xs font-bold">আর্কাইভ</button>
-            </div>
-          </div>`).join('');
         document.getElementById('donorPaginationInfo').textContent = 'পৃষ্ঠা ০ এর ০ (মোট ০ জন)';
           document.getElementById('donorPrevBtn').disabled = true;
           document.getElementById('donorNextBtn').disabled = true;
@@ -907,12 +900,23 @@
             </tr>
           `;
         }).join('');
+        document.getElementById('donorsCards').innerHTML = data.donors.map(d => `
+          <div class="p-4 space-y-1.5 text-sm">
+            <div class="flex items-center justify-between gap-2"><b class="text-gray-900">${escapeHtml(d.name)}</b><span class="bg-red-100 text-red-700 px-2 py-0.5 rounded font-black text-xs">${escapeHtml(d.blood_group)}</span></div>
+            <div class="text-xs text-gray-600"><a class="text-blue-600 font-semibold" href="tel:${escapeHtml(d.phone)}">${escapeHtml(d.phone)}</a> · ${escapeHtml(d.district)}, ${escapeHtml(d.area)}</div>
+            <div class="text-xs text-gray-500">সর্বশেষ দান: ${escapeHtml(d.last_donation_date || 'তথ্য নেই')} · মোট ${d.total_donations || 0} বার · ${d.is_available === 1 ? 'প্রস্তুত' : 'বিশ্রামে'}</div>
+            <div class="flex gap-2 pt-1">
+              <button onclick="toggleDonorStatus(${d.id})" class="flex-1 px-3 py-2 rounded-xl border text-xs font-bold ${d.is_available === 1 ? 'bg-amber-50 text-amber-600 border-amber-200' : 'bg-emerald-50 text-emerald-600 border-emerald-200'}">${d.is_available === 1 ? 'বিশ্রামে পাঠান' : 'প্রস্তুত করুন'}</button>
+              <button onclick="deleteDonor(${d.id}, this.dataset.name)" data-name="${escapeHtml(d.name)}" class="flex-1 px-3 py-2 rounded-xl border bg-red-50 text-red-600 border-red-200 text-xs font-bold">আর্কাইভ</button>
+            </div>
+          </div>`).join('');
         document.getElementById('donorPaginationInfo').textContent = `পৃষ্ঠা ${data.page} এর ${data.totalPages} (মোট ${data.total} জন)`;
         document.getElementById('donorPrevBtn').disabled = data.page <= 1;
         document.getElementById('donorNextBtn').disabled = data.page >= data.totalPages;
 
       } catch (err) {
         tbody.innerHTML = '<tr><td colspan="7" class="text-center py-8 text-red-500">ডাটা লোড করতে সমস্যা হয়েছে।</td></tr>';
+        document.getElementById('donorsCards').innerHTML = '<p class="text-center py-8 text-red-500 text-sm">ডাটা লোড করতে সমস্যা হয়েছে।</p>';
       }
     }
 
