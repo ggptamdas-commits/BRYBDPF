@@ -435,10 +435,6 @@
           <input type="checkbox" id="reg-consent" class="w-5 h-5 mt-0.5 rounded text-crimson-600 focus:ring-crimson-500 shrink-0">
           <span class="text-xs leading-5 text-slate-700">আমি সম্মত আছি — প্রয়োজনের সময় আমার নাম, রক্তের গ্রুপ ও মোবাইল নম্বর রোগীর স্বজন ও অ্যাডমিনদের দেওয়া হবে। আমি চাইলে যেকোনো সময় নাম প্রত্যাহার করতে পারবো। *</span>
         </label>
-        <label class="flex items-start gap-3 rounded-xl border border-slate-200 bg-white px-3 py-3 cursor-pointer">
-          <input type="checkbox" id="reg-future-consent" class="w-5 h-5 mt-0.5 rounded text-crimson-600 focus:ring-crimson-500 shrink-0">
-          <span class="text-xs leading-5 text-slate-700">ভবিষ্যতে আবার রক্ত দিতে রাজি আছি (ঐচ্ছিক)</span>
-        </label>
 
         <!-- Anti-Bot Captcha Verification -->
         <div class="p-3 bg-slate-50 rounded-xl border border-slate-200/80">
@@ -1021,7 +1017,7 @@
         last_donation_date: document.getElementById('reg-last-date').value || null,
         captcha_token: document.getElementById('donor-captcha-token') ? document.getElementById('donor-captcha-token').value : '',
         captcha_answer: document.getElementById('donor-captcha-answer') ? document.getElementById('donor-captcha-answer').value : '',
-        agreed_future_donation: document.getElementById('reg-future-consent').checked ? 1 : 0,
+        agreed_future_donation: 1, // donor registration itself means willing to donate in future
         agreed_data_save: consentEl.checked ? 1 : 0
       };
       btn.disabled = true;

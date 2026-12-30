@@ -1651,7 +1651,7 @@ export async function onRequest(context) {
             normalizedGender,
             parsedLastDonation.normalized,
             Math.max(0, Math.min(1000, parseInt(total_donations || "0", 10) || 0)),
-            agreed_future_donation ? 1 : 0,
+            1, // registering as a donor means willing to donate in future (checkbox removed 2026-12-30); old payloads still accepted
             agreed_data_save ? 1 : 0
           ).run();
 
