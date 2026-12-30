@@ -210,6 +210,89 @@ function isValidPhone(phone) {
   return /^01[3-9]\d{8}$/.test(norm);
 }
 
+// Free-text date/time (user request 2026-12-30: text boxes, not pickers).
+// Accepts Bengali digits, DD/MM/YYYY, DD-MM-YYYY, YYYY-MM-DD, month names
+// (Bengali/English), আজ/আগামীকাল, and times like সকাল ১০টা / বিকাল ৪টা /
+// রাত ৯টা / 10:30 AM / 14:00. Returns normalized "YYYY-MM-DD HH:MM" (BD time).
+const BN_MONTHS = { 'জানুয়ারি':1,'ফেব্রুয়ারি':2,'মার্চ':3,'এপ্রিল':4,'মে':5,'জুন':6,'জুলাই':7,'আগস্ট':8,'সেপ্টেম্বর':9,'অক্টোবর':10,'নভেম্বর':11,'ডিসেম্বর':12,
+  january:1,february:2,march:3,april:4,may:5,june:6,july:7,august:8,september:9,october:10,november:11,december:12,
+  jan:1,feb:2,mar:3,apr:4,jun:6,jul:7,aug:8,sep:9,sept:9,oct:10,nov:11,dec:12 };
+function bdToday() { return new Date(Date.now() + 6 * 3600 * 1000); } // UTC+6 wall clock as UTC fields
+function parseBnDatePart(text) {
+  const t = normalizeDigits(text).trim().toLowerCase();
+  if (!t) return null;
+  const today = bdToday();
+  if (['আজ','আজকে','today'].includes(t)) return { y: today.getUTCFullYear(), mo: today.getUTCMonth() + 1, d: today.getUTCDate() };
+  if (['আগামীকাল','আগামিকাল','tomorrow'].includes(t)) { const n = new Date(today.getTime() + 86400000); return { y: n.getUTCFullYear(), mo: n.getUTCMonth() + 1, d: n.getUTCDate() }; }
+  let m = t.match(/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})$/);
+  if (m) return validYmd(+m[1], +m[2], +m[3]);
+  m = t.match(/^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{2,4})$/);
+  if (m) { let y = +m[3]; if (y < 100) y += 2000; return validYmd(y, +m[2], +m[1]); }
+  m = t.match(/^(\d{1,2})\s+([^\s,]+)\s*,?\s*(\d{4})$/);
+  if (m && BN_MONTHS[m[2]]) return validYmd(+m[3], BN_MONTHS[m[2]], +m[1]);
+  m = t.match(/^([^\s,]+)\s+(\d{1,2})\s*,?\s*(\d{4})$/);
+  if (m && BN_MONTHS[m[1]]) return validYmd(+m[3], BN_MONTHS[m[1]], +m[2]);
+  return null;
+}
+function validYmd(y, mo, d) {
+  if (y < 2020 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return (dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d) ? { y, mo, d } : null;
+}
+function parseBnTimePart(text) {
+  const raw = normalizeDigits(text).trim().toLowerCase();
+  if (!raw) return null;
+  if (['এখন','এখনই','জরুরি','now','urgent'].includes(raw)) { const n = bdToday(); return { h: n.getUTCHours(), mi: n.getUTCMinutes() }; }
+  const periodMatch = raw.match(/(ভোর|সকাল|দুপুর|বিকাল|বিকেল|সন্ধ্যা|রাত|am|pm)/);
+  const period = periodMatch ? periodMatch[1] : '';
+  const numMatch = raw.match(/(\d{1,2})(?:\s*[:.]\s*(\d{1,2}))?/);
+  if (!numMatch) return null;
+  let h = parseInt(numMatch[1], 10);
+  let mi = numMatch[2] ? parseInt(numMatch[2], 10) : 0;
+  if (!numMatch[2]) { const mm = raw.match(/(\d{1,2})\s*মিনিট/); if (mm) mi = parseInt(mm[1], 10); }
+  if (mi > 59) return null;
+  if (period === 'pm' || period === 'দুপুর' || period === 'বিকাল' || period === 'বিকেল' || period === 'সন্ধ্যা') { if (h < 12) h += 12; }
+  else if (period === 'রাত') { if (h >= 7 && h < 12) h += 12; else if (h === 12) h = 0; }
+  else if (period === 'am' || period === 'ভোর') { if (h === 12) h = 0; }
+  // সকাল ১২টা means noon; সকাল ১-১১ stays AM. No period: 24h as typed.
+  if (h > 23) return null;
+  return { h, mi };
+}
+function parseNeededBy(dateText, timeText, combined) {
+  let datePart = String(dateText || '').trim();
+  let timePart = String(timeText || '').trim();
+  if (!datePart && combined) {
+    // Split combined "31/12/2026 সকাল 10টা" / "2026-12-31 10:00": date is the
+    // leading token(s); try longest date prefix first.
+    const tokens = String(combined).trim().split(/\s+/);
+    for (let i = Math.min(3, tokens.length); i >= 1; i--) {
+      const cand = tokens.slice(0, i).join(' ');
+      if (parseBnDatePart(cand)) { datePart = cand; timePart = tokens.slice(i).join(' '); break; }
+    }
+    if (!datePart) return { error: 'date' };
+  }
+  const date = parseBnDatePart(datePart);
+  if (!date) return { error: 'date' };
+  const today = bdToday();
+  const dateUtc = Date.UTC(date.y, date.mo - 1, date.d);
+  const todayUtc = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate());
+  if (dateUtc < todayUtc) return { error: 'past' };
+  const time = parseBnTimePart(timePart);
+  if (!time) return { error: 'time' };
+  const pad = n => String(n).padStart(2, '0');
+  return { normalized: `${date.y}-${pad(date.mo)}-${pad(date.d)} ${pad(time.h)}:${pad(time.mi)}` };
+}
+function parseLastDonationDate(text) {
+  const t = String(text || '').trim();
+  if (!t) return { normalized: null };
+  const date = parseBnDatePart(t);
+  if (!date) return { error: 'date' };
+  const today = bdToday();
+  if (Date.UTC(date.y, date.mo - 1, date.d) > Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate())) return { error: 'future' };
+  const pad = n => String(n).padStart(2, '0');
+  return { normalized: `${date.y}-${pad(date.mo)}-${pad(date.d)}` };
+}
+
 async function verifyCaptcha(env, token, userAnswer) {
   try {
     const secret = env.CAPTCHA_SECRET;
@@ -1535,6 +1618,13 @@ export async function onRequest(context) {
           if (!isValidPhone(cleanPhone)) {
             return json({ error: "সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন (যেমন: 017XXXXXXXX)।", field: "reg-phone" }, 400);
           }
+          const parsedLastDonation = parseLastDonationDate(last_donation_date);
+          if (parsedLastDonation.error === 'future') {
+            return json({ error: "সর্বশেষ রক্তদানের তারিখ ভবিষ্যতের হতে পারে না। উদাহরণ: ০১/০৯/২০২৬", field: "reg-last-date" }, 400);
+          }
+          if (parsedLastDonation.error) {
+            return json({ error: "সর্বশেষ রক্তদানের তারিখ বুঝতে পারিনি। দিন/মাস/বছর এভাবে লিখুন — উদাহরণ: ০১/০৯/২০২৬। জানা না থাকলে খালি রাখুন।", field: "reg-last-date" }, 400);
+          }
           const existing = await env.DB.prepare("SELECT id FROM donors WHERE phone = ?").bind(cleanPhone).first();
           if (existing) {
             return json({ error: "এই মোবাইল নম্বরটি দিয়ে ইতিমধ্যে ডোনার হিসেবে রেজিস্ট্রেশন করা আছে।" }, 409);
@@ -1559,7 +1649,7 @@ export async function onRequest(context) {
             String(current_address).trim().slice(0, 300),
             normalizedAge,
             normalizedGender,
-            last_donation_date || null,
+            parsedLastDonation.normalized,
             Math.max(0, Math.min(1000, parseInt(total_donations || "0", 10) || 0)),
             agreed_future_donation ? 1 : 0,
             agreed_data_save ? 1 : 0
@@ -1584,7 +1674,7 @@ export async function onRequest(context) {
           if (await isRateLimited(env, `request-create:${ip}`, 10, 60)) return json({ error: "অনেকবার রিকোয়েস্ট করা হয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করুন।" }, 429);
           const body = await request.json();
           const {
-            patient_name, blood_group, units, district, thana, needed_by,
+            patient_name, blood_group, units, district, thana, needed_by, needed_date, needed_time,
             hospital_name, location, note, contact_phone, urgency,
             requester_name, hemoglobin, hemoglobin_unknown,
             captcha_token, captcha_answer, agreed_future_donation, agreed_data_save
@@ -1600,14 +1690,24 @@ export async function onRequest(context) {
           const normalizedHemoglobin = String(hemoglobin || '').trim().slice(0, 30);
           const isHemoglobinUnknown = Number(hemoglobin_unknown) === 1 || hemoglobin_unknown === true;
           const normalizedPatientName = String(patient_name || '').trim().slice(0, 120);
-          const normalizedNeededBy = String(needed_by || '').trim().slice(0, 160);
+          const parsedNeededBy = parseNeededBy(needed_date, needed_time, needed_by);
+          const normalizedNeededBy = parsedNeededBy.normalized || '';
           const normalizedHospital = String(hospital_name || '').trim().slice(0, 180);
           const normalizedLocation = String(location || '').trim().slice(0, 240);
           const normalizedNote = String(note || '').trim().slice(0, 500);
           const normalizedPatientBloodGroup = normalizeBloodGroup(blood_group);
           const parsedUnits = Number(units);
-          if (!normalizedPatientName || !blood_group || !district || !normalizedNeededBy || !normalizedHospital || !normalizedLocation || !contact_phone || !String(requester_name || '').trim() || !normalizedNote || (!normalizedHemoglobin && !isHemoglobinUnknown)) {
+          if (!normalizedPatientName || !blood_group || !district || !(String(needed_by || '').trim() || String(needed_date || '').trim()) || !normalizedHospital || !normalizedLocation || !contact_phone || !String(requester_name || '').trim() || !normalizedNote || (!normalizedHemoglobin && !isHemoglobinUnknown)) {
             return json({ error: "আবেদনের সকল প্রয়োজনীয় তথ্য পূরণ করুন।" }, 400);
+          }
+          if (parsedNeededBy.error === 'past') {
+            return json({ error: "তারিখটি অতীতের হয়ে গেছে। আজ বা আগামী তারিখ লিখুন — উদাহরণ: ৩১/১২/২০২৬", code: "INVALID_NEEDED_DATE", field: "req-needed-date" }, 400);
+          }
+          if (parsedNeededBy.error === 'date') {
+            return json({ error: "তারিখ বুঝতে পারিনি। দিন/মাস/বছর এভাবে লিখুন — উদাহরণ: ৩১/১২/২০২৬ (আজ হলে \"আজ\" লিখলেও হবে)।", code: "INVALID_NEEDED_DATE", field: "req-needed-date" }, 400);
+          }
+          if (parsedNeededBy.error === 'time') {
+            return json({ error: "সময় বুঝতে পারিনি। এভাবে লিখুন — উদাহরণ: সকাল ১০টা, বিকাল ৪টা বা রাত ৯টা।", code: "INVALID_NEEDED_TIME", field: "req-needed-time" }, 400);
           }
           if (!VALID_BLOOD_GROUPS.has(normalizedPatientBloodGroup)) {
             return json({ error: "সঠিক ব্লাড গ্রুপ নির্বাচন করুন।", code: "INVALID_BLOOD_GROUP" }, 400);
