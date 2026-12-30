@@ -1,0 +1,29 @@
+# BRYBDPF Telegram maintenance cron.
+# Deploy (production, only after approval):
+#   npx wrangler deploy --config cron/wrangler.cron.toml
+# Preview test binding is in [env.preview] and points ONLY at the preview DB:
+#   npx wrangler deploy --config cron/wrangler.cron.toml --env preview
+name = "brybdpf-telegram-cron"
+main = "worker.js"
+compatibility_date = "2024-09-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "brybdpf-db"
+database_id = "cedeb5e7-0e3b-42fc-97cd-d87dd784e944"
+
+[env.preview]
+name = "brybdpf-telegram-cron-preview"
+
+[env.preview.triggers]
+crons = ["*/5 * * * *"]
+
+[[env.preview.d1_databases]]
+binding = "DB"
+database_name = "brybdpf-preview-db"
+database_id = "8c01c80a-647b-4d37-a933-67745031209a"

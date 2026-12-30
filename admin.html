@@ -43,7 +43,7 @@
         </div>
         <div>
           <label class="block text-sm font-semibold text-gray-700 mb-1">টেলিগ্রাম বট টোকেন (ঐচ্ছিক)</label>
-          <input type="text" id="setupTgToken" class="w-full px-4 py-2 border rounded-xl focus:ring-2 focus:ring-red-500 focus:outline-none" placeholder="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11">
+          <input type="text" id="setupTgToken" class="w-full px-4 py-2 border rounded-xl focus:ring-2 focus:ring-red-500 focus:outline-none" placeholder="নতুন টোকেন দিলেই কেবল বদলাবে; খালি রাখলে আগেরটাই থাকবে">
         </div>
         <div>
           <label class="block text-sm font-semibold text-gray-700 mb-1">টেলিগ্রাম অ্যাডমিন চ্যাট আইডি (কমা দিয়ে পৃথক)</label>
@@ -294,7 +294,7 @@
             <form id="settingsForm" onsubmit="saveSettings(event)" class="space-y-4">
               <div>
                 <label class="block text-xs font-bold text-gray-700 uppercase mb-1">বট টোকেন (Bot Token)</label>
-                <input type="text" id="settingTgToken" class="w-full px-3 py-2 border rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none" placeholder="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11">
+                <input type="password" autocomplete="off" id="settingTgToken" class="w-full px-3 py-2 border rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none" placeholder="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11">
                 <p id="currentTgTokenMasked" class="text-xs text-gray-400 mt-1"></p>
               </div>
               <div>
@@ -307,11 +307,12 @@
                 <div id="telegramAdminRows" class="space-y-2"></div>
                 <span class="text-xs text-gray-400">প্রতিটি আইডির পাশে নাম লিখুন। নাম খালি থাকলেও Telegram workflow কাজ করবে।</span>
               </div>
+              <div id="telegramDeadBanner" class="hidden bg-red-50 border border-red-200 text-red-700 text-xs font-bold rounded-xl px-3 py-2"></div>
               <div class="flex gap-2">
-                <button type="submit" class="flex-1 bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 rounded-xl text-sm transition">
+                <button type="submit" id="saveSettingsBtn" class="flex-1 bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 rounded-xl text-sm transition">
                   সেটিংস সংরক্ষণ করুন
                 </button>
-                <button type="button" onclick="testTelegramAlert()" class="bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold px-4 py-2 rounded-xl text-sm transition flex items-center gap-1.5">
+                <button type="button" id="testTelegramBtn" onclick="testTelegramAlert()" class="bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold px-4 py-2 rounded-xl text-sm transition flex items-center gap-1.5">
                   <i class="fa-solid fa-paper-plane"></i>
                   <span>টেস্ট</span>
                 </button>
@@ -1044,7 +1045,36 @@
     }
 
     // Load Settings
+    async function loadTelegramDeadBanner() {
+      try {
+        const res = await fetch('/api/admin/telegram-delivery');
+        if (!res.ok) return;
+        const data = await res.json();
+        const banner = document.getElementById('telegramDeadBanner');
+        const dead = (data.failures || []).filter(f => f.status === 'dead');
+        if (!banner) return;
+        if (!dead.length) { banner.classList.add('hidden'); banner.innerHTML = ''; return; }
+        banner.classList.remove('hidden');
+        banner.innerHTML = '⚠️ ' + dead.length + 'টি Telegram alert পৌঁছায়নি (dead)। ' +
+          dead.map(f => '<button type="button" class="underline font-black" onclick="requeueTelegramDelivery(' + Number(f.request_id) + ',\'' + String(f.admin_uid).replace(/[^0-9-]/g, '') + '\')">#' + Number(f.request_id) + ' আবার পাঠান</button>').join(' ');
+      } catch (e) {}
+    }
+
+    async function requeueTelegramDelivery(requestId, adminUid) {
+      try {
+        const res = await fetch('/api/admin/telegram-delivery/requeue', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ request_id: requestId, admin_uid: adminUid })
+        });
+        const data = await res.json().catch(() => ({}));
+        showToast(res.ok ? 'Alert আবার পাঠানোর জন্য queue হয়েছে' : (data.error || 'Requeue ব্যর্থ হয়েছে'), res.ok ? 'success' : 'error');
+        loadTelegramDeadBanner();
+      } catch (e) { showToast('আবার চেষ্টা করুন', 'error'); }
+    }
+
     async function loadSettings() {
+      loadTelegramDeadBanner();
       try {
         const data = await fetchAdminJson('/api/admin/settings', 'settings');
         if (data) {
@@ -1058,33 +1088,48 @@
 
     async function saveSettings(e) {
       e.preventDefault();
-      const token = document.getElementById('settingTgToken').value;
+      const token = document.getElementById('settingTgToken').value.trim();
       const entries = collectTelegramAdminEntries();
       if (!entries.length) {
         showToast('কমপক্ষে একটি বৈধ Telegram admin ID দিন', 'error');
         return;
       }
-      const uids = JSON.stringify(entries);
-
+      const payload = { telegram_admin_uids: JSON.stringify(entries) };
+      // Empty token field = keep the saved token; never send it as blank.
+      if (token) payload.telegram_bot_token = token;
+      const btn = document.getElementById('saveSettingsBtn');
+      if (btn) { btn.disabled = true; btn.classList.add('opacity-60'); }
       try {
         const res = await fetch('/api/admin/settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ telegram_bot_token: token, telegram_admin_uids: uids })
+          body: JSON.stringify(payload)
         });
-        if (res.ok) {
-          showToast('সেটিংস সফলভাবে সংরক্ষিত হয়েছে!', 'success');
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.success) {
+          document.getElementById('settingTgToken').value = '';
+          if (data.webhook && data.webhook.configured === false && data.webhook.error) {
+            showToast('সেটিংস সংরক্ষিত, কিন্তু webhook সেট হয়নি: ' + data.webhook.error, 'error');
+          } else if (data.webhook && data.webhook.skipped === 'preview') {
+            showToast('সেটিংস সংরক্ষিত হয়েছে (preview বলে webhook বদলানো হয়নি)', 'success');
+          } else {
+            showToast('সেটিংস সফলভাবে সংরক্ষিত হয়েছে!', 'success');
+          }
           clearAdminDataCache('settings');
           loadSettings();
         } else {
-          showToast('সংরক্ষণ ব্যর্থ হয়েছে', 'error');
+          showToast(data.error || 'সংরক্ষণ ব্যর্থ হয়েছে', 'error');
         }
       } catch (err) {
         showToast('আবার চেষ্টা করুন', 'error');
+      } finally {
+        if (btn) { btn.disabled = false; btn.classList.remove('opacity-60'); }
       }
     }
 
     async function testTelegramAlert() {
+      const btn = document.getElementById('testTelegramBtn');
+      if (btn) { btn.disabled = true; btn.classList.add('opacity-60'); }
       try {
         showToast('টেস্ট পাঠানো হচ্ছে...', 'success');
         const res = await fetch('/api/admin/test-telegram', { method: 'POST' });
@@ -1096,6 +1141,8 @@
         }
       } catch (e) {
         showToast('আবার চেষ্টা করুন', 'error');
+      } finally {
+        if (btn) { btn.disabled = false; btn.classList.remove('opacity-60'); }
       }
     }
 

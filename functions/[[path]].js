@@ -196,6 +196,10 @@ async function sendTelegramMessageWithFallback(token, uid, messageHtml, inlineBu
     });
     if (res.ok) return { ok: true };
     const errData = await res.json().catch(() => ({}));
+    const retryAfter = Number(errData?.parameters?.retry_after) || 0;
+    if (res.status === 429) {
+      return { ok: false, status: 429, retryAfter, error: `HTTP 429: ${String(errData?.description || 'Too Many Requests').slice(0, 180)}` };
+    }
     const fallbackRes = await telegramFetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -206,7 +210,7 @@ async function sendTelegramMessageWithFallback(token, uid, messageHtml, inlineBu
       })
     });
     if (fallbackRes.ok) return { ok: true, fallback: true };
-    return { ok: false, error: `HTTP ${res.status}: ${String(errData?.description || 'Telegram delivery failed').slice(0, 180)}` };
+    return { ok: false, status: res.status, retryAfter, error: `HTTP ${res.status}: ${String(errData?.description || 'Telegram delivery failed').slice(0, 180)}` };
   } catch (error) {
     return { ok: false, error: String(error?.name === 'AbortError' ? 'Telegram request timed out' : 'Telegram network error').slice(0, 180) };
   }
@@ -268,7 +272,7 @@ async function sendTelegramAlert(env, requestData, matchedDonors) {
       const claim = await env.DB.prepare(`
         UPDATE telegram_alert_deliveries
         SET status = 'sending', attempt_count = attempt_count + 1, last_attempt_at = datetime('now')
-        WHERE request_id = ? AND admin_uid = ? AND status != 'sent'
+        WHERE request_id = ? AND admin_uid = ? AND status NOT IN ('sent', 'dead')
           AND attempt_count < 5
           AND (status != 'sending' OR last_attempt_at IS NULL OR last_attempt_at < datetime('now', '-2 minutes'))
           AND (next_attempt_at IS NULL OR next_attempt_at <= datetime('now'))
@@ -276,18 +280,33 @@ async function sendTelegramAlert(env, requestData, matchedDonors) {
       if (!(claim?.meta?.changes > 0)) continue;
 
       let result = { ok: false, error: 'Telegram delivery failed' };
-      for (let attempt = 0; attempt < 3 && !result.ok; attempt++) {
+      // One immediate retry for transient network/5xx only; 429 waits for the
+      // scheduled sweep so we never hammer Telegram or burn free-tier CPU.
+      for (let attempt = 0; attempt < 2 && !result.ok; attempt++) {
         result = await sendTelegramMessageWithFallback(token, uid, messageHtml, inlineButtons);
-        if (!result.ok && attempt < 2) await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
+        if (!result.ok && result.status === 429) break;
+        if (!result.ok && attempt < 1 && (!result.status || result.status >= 500)) {
+          await new Promise(resolve => setTimeout(resolve, 500));
+        } else break;
       }
       if (result.ok) delivery.textSent += 1;
       else delivery.failed += 1;
+      const retryAfterSec = Math.min(Math.max(Number(result.retryAfter) || 0, 0), 3600);
       await env.DB.prepare(`
         UPDATE telegram_alert_deliveries
-        SET status = ?, last_error = ?, delivered_at = CASE WHEN ? = 'sent' THEN datetime('now') ELSE delivered_at END,
-            next_attempt_at = CASE WHEN ? = 'sent' THEN NULL WHEN attempt_count >= 5 THEN datetime('now', '+15 minutes') ELSE datetime('now', '+5 minutes') END
+        SET status = CASE WHEN ? = 'sent' THEN 'sent' WHEN attempt_count >= 5 THEN 'dead' ELSE 'failed' END,
+            last_error = ?,
+            delivered_at = CASE WHEN ? = 'sent' THEN datetime('now') ELSE delivered_at END,
+            next_attempt_at = CASE
+              WHEN ? = 'sent' THEN NULL
+              WHEN attempt_count >= 5 THEN NULL
+              WHEN ? > 0 THEN datetime('now', '+' || ? || ' seconds')
+              WHEN attempt_count <= 1 THEN datetime('now', '+5 minutes')
+              WHEN attempt_count = 2 THEN datetime('now', '+15 minutes')
+              WHEN attempt_count = 3 THEN datetime('now', '+30 minutes')
+              ELSE datetime('now', '+60 minutes') END
         WHERE request_id = ? AND admin_uid = ?
-      `).bind(result.ok ? 'sent' : 'failed', result.ok ? null : result.error, result.ok ? 'sent' : 'failed', result.ok ? 'sent' : 'failed', requestData.id, uid).run();
+      `).bind(result.ok ? 'sent' : 'failed', result.ok ? null : result.error, result.ok ? 'sent' : 'failed', result.ok ? 'sent' : 'failed', retryAfterSec, retryAfterSec, requestData.id, uid).run();
     }
     return delivery;
   } catch (err) {
@@ -296,7 +315,7 @@ async function sendTelegramAlert(env, requestData, matchedDonors) {
   }
 }
 
-async function retryPendingTelegramDeliveries(env) {
+export async function retryPendingTelegramDeliveries(env) {
   try {
     await ensureTelegramTables(env);
     const { results: pending } = await env.DB.prepare(`
@@ -326,6 +345,77 @@ async function retryPendingTelegramDeliveries(env) {
   } catch (error) {
     console.error('Telegram retry sweep failed:', String(error?.message || error).slice(0, 250));
   }
+}
+
+async function alertDeadTelegramDeliveries(env) {
+  const summary = { dead: 0, alerted: 0 };
+  await ensureTelegramTables(env);
+  const { results: dead } = await env.DB.prepare(`
+    SELECT request_id, admin_uid, last_error, alert_attempts
+    FROM telegram_alert_deliveries
+    WHERE status = 'dead' AND alerted_at IS NULL AND COALESCE(alert_attempts, 0) < 12
+    ORDER BY last_attempt_at ASC LIMIT 5
+  `).all();
+  summary.dead = (dead || []).length;
+  if (!summary.dead) return summary;
+  let token = "";
+  let adminUidsStr = "";
+  const { results: settings } = await env.DB.prepare(
+    "SELECT key, value FROM admin_settings WHERE key IN ('telegram_bot_token', 'telegram_admin_uids')"
+  ).all();
+  for (const row of settings || []) {
+    if (row.key === "telegram_bot_token") token = row.value;
+    if (row.key === "telegram_admin_uids") adminUidsStr = row.value;
+  }
+  if (!token && env.TELEGRAM_BOT_TOKEN) token = env.TELEGRAM_BOT_TOKEN;
+  if (!adminUidsStr && env.TELEGRAM_ADMIN_IDS) adminUidsStr = env.TELEGRAM_ADMIN_IDS;
+  const uids = parseTelegramAdminUids(adminUidsStr);
+  for (const row of dead) {
+    // Alert the OTHER admins: the dead recipient may have blocked the bot.
+    const recipients = uids.filter(uid => String(uid) !== String(row.admin_uid));
+    let delivered = false;
+    if (token && recipients.length) {
+      const text = `⚠️ <b>Telegram alert পৌঁছায়নি</b>\nরিকোয়েস্ট #${row.request_id}-এর alert admin <code>${escapeHtml(row.admin_uid)}</code>-এর কাছে ৫ বার চেষ্টার পরও যায়নি।\nকারণ: ${escapeHtml(String(row.last_error || 'অজানা').slice(0, 180))}\nAdmin panel থেকে requeue করা যাবে।`;
+      for (const uid of recipients) {
+        const res = await tgSendMessage(token, uid, text).catch(() => null);
+        if (res?.ok) { delivered = true; break; }
+      }
+    }
+    await env.DB.prepare(
+      "UPDATE telegram_alert_deliveries SET alert_attempts = COALESCE(alert_attempts, 0) + 1, alerted_at = CASE WHEN ? THEN datetime('now') ELSE alerted_at END WHERE request_id = ? AND admin_uid = ?"
+    ).bind(delivered ? 1 : 0, row.request_id, row.admin_uid).run();
+    if (delivered) summary.alerted += 1;
+  }
+  return summary;
+}
+
+export async function runTelegramMaintenance(env) {
+  const summary = { retried: true, dead: 0, alerted: 0, cleaned: 0 };
+  await ensureTelegramTables(env);
+  await ensureOptionalFields(env).catch(() => {});
+  await retryPendingTelegramDeliveries(env);
+  const deadSummary = await alertDeadTelegramDeliveries(env).catch(error => {
+    console.error('Dead delivery alert failed:', String(error?.message || error).slice(0, 250));
+    return { dead: 0, alerted: 0 };
+  });
+  summary.dead = deadSummary.dead;
+  summary.alerted = deadSummary.alerted;
+  // Bounded cleanup: expired operational rows only, capped per run so a
+  // backlog can never turn into a free-tier write burst. User data tables
+  // (donors, blood_requests, admins, deliveries) are never cleaned here.
+  const cleanups = [
+    "DELETE FROM sessions WHERE rowid IN (SELECT rowid FROM sessions WHERE expires_at < datetime('now') LIMIT 500)",
+    "DELETE FROM admin_sessions WHERE rowid IN (SELECT rowid FROM admin_sessions WHERE expires_at < datetime('now') LIMIT 500)",
+    "DELETE FROM rate_limits WHERE rowid IN (SELECT rowid FROM rate_limits WHERE created_at < datetime('now', '-2 hours') LIMIT 500)",
+    "DELETE FROM telegram_update_receipts WHERE rowid IN (SELECT rowid FROM telegram_update_receipts WHERE status = 'done' AND COALESCE(processed_at, received_at) < datetime('now', '-7 days') LIMIT 500)",
+    "DELETE FROM captcha_challenges WHERE rowid IN (SELECT rowid FROM captcha_challenges WHERE expires_at < datetime('now') LIMIT 500)",
+    "DELETE FROM bot_admin_states WHERE rowid IN (SELECT rowid FROM bot_admin_states WHERE updated_at < datetime('now', '-1 day') LIMIT 500)"
+  ];
+  for (const sql of cleanups) {
+    const res = await env.DB.prepare(sql).run().catch(() => null);
+    summary.cleaned += Number(res?.meta?.changes) || 0;
+  }
+  return summary;
 }
 
 function sqliteExpiry(days) {
@@ -405,6 +495,16 @@ async function getAuthenticatedAdmin(request, env) {
 }
 
 const TELEGRAM_WEBHOOK_SECRET_KEY = "telegram_webhook_secret";
+
+// The Telegram webhook must only ever point at the production origin. Preview
+// deployments (*.brybdpf.pages.dev) fail this exact-match check, so testing
+// on preview can never steal the production bot's webhook.
+export function isProductionOrigin(origin, env) {
+  const allowed = new Set(["https://brybdpf.pages.dev"]);
+  const configured = String(env?.PUBLIC_ORIGIN || "").trim().replace(/\/$/, "");
+  if (configured) allowed.add(configured);
+  return allowed.has(String(origin || "").trim().replace(/\/$/, ""));
+}
 const HTML_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com data:; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 let telegramTablesReady = null;
 let optionalFieldsReady = null;
@@ -433,15 +533,34 @@ async function ensureOptionalFields(env) {
 }
 async function ensureTelegramTables(env) {
   if (!telegramTablesReady) {
-    telegramTablesReady = Promise.all([
-      env.DB.prepare("CREATE TABLE IF NOT EXISTS bot_admin_states (admin_uid TEXT PRIMARY KEY, state TEXT, data TEXT, updated_at TEXT DEFAULT (datetime('now')))").run(),
-      env.DB.prepare("CREATE TABLE IF NOT EXISTS telegram_update_receipts (update_id INTEGER PRIMARY KEY, received_at TEXT DEFAULT (datetime('now')))").run(),
-      env.DB.prepare("CREATE TABLE IF NOT EXISTS telegram_alert_claims (request_id INTEGER PRIMARY KEY, claimed_at TEXT DEFAULT (datetime('now')))").run(),
-      env.DB.prepare("CREATE TABLE IF NOT EXISTS telegram_alert_deliveries (request_id INTEGER NOT NULL, admin_uid TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempt_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, last_attempt_at TEXT, next_attempt_at TEXT, delivered_at TEXT, PRIMARY KEY (request_id, admin_uid))").run(),
-      env.DB.prepare("CREATE TABLE IF NOT EXISTS telegram_request_claims (request_id INTEGER PRIMARY KEY, admin_uid TEXT NOT NULL, claimed_at TEXT DEFAULT (datetime('now')))").run(),
-      env.DB.prepare("CREATE TABLE IF NOT EXISTS telegram_admin_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, admin_uid TEXT NOT NULL, action TEXT NOT NULL, entity_type TEXT, entity_id INTEGER, details TEXT, created_at TEXT DEFAULT (datetime('now')))").run(),
-      env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_tg_audit_created ON telegram_admin_audit(created_at)").run()
-    ]).catch(error => { telegramTablesReady = null; throw error; });
+    const addColumn = async (sql) => {
+      try {
+        await env.DB.prepare(sql).run();
+      } catch (error) {
+        const message = String(error?.message || error).toLowerCase();
+        if (!message.includes('duplicate column') && !message.includes('already exists')) throw error;
+      }
+    };
+    telegramTablesReady = (async () => {
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS bot_admin_states (admin_uid TEXT PRIMARY KEY, state TEXT, data TEXT, updated_at TEXT DEFAULT (datetime('now')) )").run();
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS telegram_update_receipts (update_id INTEGER PRIMARY KEY, received_at TEXT DEFAULT (datetime('now')), status TEXT NOT NULL DEFAULT 'done', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, processed_at TEXT, updated_at TEXT)").run();
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS telegram_alert_claims (request_id INTEGER PRIMARY KEY, claimed_at TEXT DEFAULT (datetime('now')) )").run();
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS telegram_alert_deliveries (request_id INTEGER NOT NULL, admin_uid TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempt_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, last_attempt_at TEXT, next_attempt_at TEXT, delivered_at TEXT, alerted_at TEXT, alert_attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (request_id, admin_uid))").run();
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS telegram_request_claims (request_id INTEGER PRIMARY KEY, admin_uid TEXT NOT NULL, claimed_at TEXT DEFAULT (datetime('now')) )").run();
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS telegram_admin_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, admin_uid TEXT NOT NULL, action TEXT NOT NULL, entity_type TEXT, entity_id INTEGER, details TEXT, created_at TEXT DEFAULT (datetime('now')) )").run();
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS donation_events (id INTEGER PRIMARY KEY AUTOINCREMENT, donor_id INTEGER NOT NULL, donation_date TEXT NOT NULL, admin_uid TEXT, created_at TEXT DEFAULT (datetime('now')), UNIQUE(donor_id, donation_date))").run();
+      // Additive columns for databases created before Phase 2.
+      await addColumn("ALTER TABLE telegram_update_receipts ADD COLUMN status TEXT NOT NULL DEFAULT 'done'");
+      await addColumn("ALTER TABLE telegram_update_receipts ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
+      await addColumn("ALTER TABLE telegram_update_receipts ADD COLUMN last_error TEXT");
+      await addColumn("ALTER TABLE telegram_update_receipts ADD COLUMN processed_at TEXT");
+      await addColumn("ALTER TABLE telegram_update_receipts ADD COLUMN updated_at TEXT");
+      await addColumn("ALTER TABLE telegram_alert_deliveries ADD COLUMN alerted_at TEXT");
+      await addColumn("ALTER TABLE telegram_alert_deliveries ADD COLUMN alert_attempts INTEGER NOT NULL DEFAULT 0");
+      await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_tg_audit_created ON telegram_admin_audit(created_at)").run();
+      await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_tg_receipt_status ON telegram_update_receipts(status, updated_at)").run();
+      await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_tg_delivery_status ON telegram_alert_deliveries(status, next_attempt_at)").run();
+    })().catch(error => { telegramTablesReady = null; throw error; });
   }
   return telegramTablesReady;
 }
@@ -768,7 +887,7 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
 
     const renderPending = async (targetChatId, targetMsgId, isCb, adminUid = targetChatId) => {
       const { results } = await env.DB.prepare(
-        "SELECT id, patient_name, blood_group, units, hospital_name, district, thana, needed_by, urgency, status, hemoglobin, hemoglobin_unknown, created_at FROM blood_requests WHERE LOWER(status) IN ('pending', 'matched') ORDER BY CASE WHEN LOWER(COALESCE(urgency, 'urgent')) = 'urgent' THEN 0 ELSE 1 END, id DESC LIMIT 8"
+        "SELECT id, patient_name, blood_group, units, hospital_name, district, thana, location, note, needed_by, urgency, status, hemoglobin, hemoglobin_unknown, created_at FROM blood_requests WHERE LOWER(status) IN ('pending', 'matched') ORDER BY CASE WHEN LOWER(COALESCE(urgency, 'urgent')) = 'urgent' THEN 0 ELSE 1 END, id DESC LIMIT 8"
       ).all();
       const rows = results || [];
       const claims = rows.length ? await env.DB.prepare(`SELECT request_id, admin_uid FROM telegram_request_claims WHERE request_id IN (${rows.map(() => '?').join(',')})`).bind(...rows.map(r => r.id)).all() : { results: [] };
@@ -921,10 +1040,31 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
       }
 
       if (data.startsWith("cb:don_confirm:")) {
-        const donorId = data.slice("cb:don_confirm:".length);
+        const parts = data.split(":");
+        const donorId = parts[2];
+        const nonce = parts[3] || "";
+        // Atomically consume the one-time confirmation state. A double-tap or
+        // an old button (wrong/missing nonce) consumes nothing and changes
+        // nothing.
+        const consumed = await env.DB.prepare(
+          "DELETE FROM bot_admin_states WHERE admin_uid = ? AND state = 'donation_confirm' AND data = ?"
+        ).bind(String(fromId), JSON.stringify({ donor_id: Number(donorId), nonce })).run();
+        if (!(consumed?.meta?.changes > 0)) {
+          await tgSendOrEdit(token, chatId, messageId, "ℹ️ এই নিশ্চিতকরণটি ইতিমধ্যে প্রসেস হয়েছে অথবা মেয়াদ শেষ। ডোনারের তথ্য আবার বদলানো হয়নি।", [[{ text: "🔙 মূল মেনু", callback_data: "cb:menu" }]], true);
+          return;
+        }
         const donor = await env.DB.prepare("SELECT id, name, blood_group, gender, is_available FROM donors WHERE id = ?").bind(donorId).first();
         if (!donor) {
           await tgSendOrEdit(token, chatId, messageId, "❌ ডোনারটি পাওয়া যায়নি।", [[{ text: "🔙 মূল মেনু", callback_data: "cb:menu" }]], true);
+          return;
+        }
+        // Second layer: one donation event per donor per day, enforced by a
+        // UNIQUE constraint even if two admins confirm at the same moment.
+        const event = await env.DB.prepare(
+          "INSERT OR IGNORE INTO donation_events (donor_id, donation_date, admin_uid) VALUES (?, date('now'), ?)"
+        ).bind(donor.id, String(fromId)).run();
+        if (!(event?.meta?.changes > 0)) {
+          await tgSendOrEdit(token, chatId, messageId, `ℹ️ <b>${escapeHtml(donor.name)}</b>-এর আজকের রক্তদান ইতিমধ্যে সংরক্ষিত আছে। আবার count করা হয়নি।`, [[{ text: "🔙 মূল মেনু", callback_data: "cb:menu" }]], true);
           return;
         }
         const isFemale = /female|মহিলা|নারী|মেয়ে|মেয়ে/i.test(String(donor.gender || ''));
@@ -936,7 +1076,6 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
         await env.DB.prepare("UPDATE donors SET total_donations = COALESCE(total_donations, 0) + 1, last_donation_date = date('now'), next_available_date = ?, is_available = 0, updated_at = datetime('now') WHERE id = ?").bind(nextDate, donorId).run();
         await recordTelegramAudit(env, fromId, 'DONATION_COMPLETE', 'donor', donorId, `${donor.name} • ${donor.blood_group} • ${months} months unavailable`);
         if (publicOrigin) invalidatePublicStatsCache(publicOrigin, ctx);
-        await env.DB.prepare("DELETE FROM bot_admin_states WHERE admin_uid = ?").bind(String(fromId)).run();
         await tgSendOrEdit(token, chatId, messageId, `✅ <b>রক্তদান সম্পন্ন হিসেবে সংরক্ষণ হয়েছে</b>\n\n👤 ${escapeHtml(donor.name)} (${escapeHtml(donor.blood_group)})\n📅 আজকের ডোনেশন যোগ হয়েছে\n⏸️ ${months} মাসের জন্য আন-অ্যাভেইলেবল\n🟢 আবার রক্ত দিতে পারবেন: <b>${nextDateBn}</b>`, [[{ text: "💉 আরেকজনের ডোনেশন মার্ক করুন", callback_data: "cb:mark_donation" }], [{ text: "🔙 মূল মেনু", callback_data: "cb:menu" }]], true);
         return;
       }
@@ -1020,9 +1159,10 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
           await tgSendMessage(token, chatId, "❌ এই ফোন নম্বরের কোনো নিবন্ধিত ডোনার পাওয়া যায়নি। নম্বরটি আবার পাঠান বা বাতিল করুন।", [[{ text: "🔄 আবার চেষ্টা", callback_data: "cb:mark_donation" }], [{ text: "❌ বাতিল", callback_data: "cb:don_cancel" }]]);
           return;
         }
-        await env.DB.prepare("INSERT OR REPLACE INTO bot_admin_states (admin_uid, state, data, updated_at) VALUES (?, 'donation_confirm', ?, datetime('now'))").bind(String(fromId), JSON.stringify({ donor_id: donor.id })).run();
+        const confirmNonce = generateRandomToken(8);
+        await env.DB.prepare("INSERT OR REPLACE INTO bot_admin_states (admin_uid, state, data, updated_at) VALUES (?, 'donation_confirm', ?, datetime('now'))").bind(String(fromId), JSON.stringify({ donor_id: donor.id, nonce: confirmNonce })).run();
         const genderText = /female|মহিলা|নারী|মেয়ে|মেয়ে/i.test(String(donor.gender || '')) ? 'নারী' : 'পুরুষ';
-        await tgSendMessage(token, chatId, `🔎 <b>ডোনার পাওয়া গেছে</b>\n\n👤 নাম: <b>${escapeHtml(donor.name)}</b>\n🩸 গ্রুপ: <b>${escapeHtml(donor.blood_group)}</b>\n⚧ লিঙ্গ: ${genderText}\n📞 ফোন: <code>${escapeHtml(cleanPhone)}</code>\n\nআপনি কি নিশ্চিত যে এই ডোনার আজ রক্ত দিয়েছেন?`, [[{ text: "✅ হ্যাঁ, নিশ্চিত", callback_data: `cb:don_confirm:${donor.id}` }, { text: "❌ না, বাতিল", callback_data: "cb:don_cancel" }]]);
+        await tgSendMessage(token, chatId, `🔎 <b>ডোনার পাওয়া গেছে</b>\n\n👤 নাম: <b>${escapeHtml(donor.name)}</b>\n🩸 গ্রুপ: <b>${escapeHtml(donor.blood_group)}</b>\n⚧ লিঙ্গ: ${genderText}\n📞 ফোন: <code>${escapeHtml(cleanPhone)}</code>\n\nআপনি কি নিশ্চিত যে এই ডোনার আজ রক্ত দিয়েছেন?`, [[{ text: "✅ হ্যাঁ, নিশ্চিত", callback_data: `cb:don_confirm:${donor.id}:${confirmNonce}` }, { text: "❌ না, বাতিল", callback_data: "cb:don_cancel" }]]);
         return;
       }
 
@@ -1082,7 +1222,10 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
       return;
     }
   } catch (err) {
-    console.error("Telegram bot error:", err);
+    // Rethrow so the webhook receipt is marked failed and Telegram retries,
+    // instead of silently losing the update.
+    console.error("Telegram bot error:", String(err?.message || err).slice(0, 300));
+    throw err;
   }
 }
 
@@ -1132,26 +1275,56 @@ export async function onRequest(context) {
       if (path.startsWith('/api/')) await ensureOptionalFields(env);
 
       if (path === "/api/telegram/webhook" && method === "POST") {
+        // Preview deployments must never process bot updates.
+        if (!isProductionOrigin(url.origin, env)) return json({ ok: false, error: "webhook is production-only" }, 403);
+        let updateId = null;
         try {
           const secretRow = await env.DB.prepare("SELECT value FROM admin_settings WHERE key = ?").bind(TELEGRAM_WEBHOOK_SECRET_KEY).first();
           const expectedSecret = env.TELEGRAM_WEBHOOK_SECRET || secretRow?.value || "";
           const suppliedSecret = request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "";
           if (!expectedSecret || suppliedSecret !== expectedSecret) return json({ ok: false }, 403);
           const update = await request.json();
-          // Telegram retries webhook deliveries. Ignore an update already processed,
-          // preventing duplicate messages and duplicate donation/status actions.
-          if (update?.update_id !== undefined) {
+          if (update?.update_id !== undefined && update?.update_id !== null) {
+            updateId = Number(update.update_id);
             await ensureTelegramTables(env);
-            const receipt = await env.DB.prepare("INSERT OR IGNORE INTO telegram_update_receipts (update_id) VALUES (?)").bind(Number(update.update_id)).run();
-            if (!(receipt?.meta?.changes > 0)) return json({ ok: true, duplicate: true });
-            if (Math.random() < 0.01) await env.DB.prepare("DELETE FROM telegram_update_receipts WHERE received_at < datetime('now', '-2 days')").run().catch(() => {});
+            // Atomic claim: only a new, previously-failed, or stale-processing
+            // update may proceed. Done updates are duplicates; a fresh
+            // processing row gets 503 so Telegram retries instead of the
+            // update being lost.
+            const claim = await env.DB.prepare(`
+              INSERT INTO telegram_update_receipts (update_id, status, attempts, updated_at)
+              VALUES (?, 'processing', 1, datetime('now'))
+              ON CONFLICT(update_id) DO UPDATE SET
+                status = 'processing', attempts = attempts + 1, updated_at = datetime('now')
+              WHERE telegram_update_receipts.status = 'failed'
+                 OR (telegram_update_receipts.status = 'processing'
+                     AND COALESCE(telegram_update_receipts.updated_at, telegram_update_receipts.received_at) < datetime('now', '-2 minutes'))
+            `).bind(updateId).run();
+            if (!(claim?.meta?.changes > 0)) {
+              const row = await env.DB.prepare("SELECT status, attempts FROM telegram_update_receipts WHERE update_id = ?").bind(updateId).first();
+              if (row?.status === 'processing') return json({ ok: false, error: "update already processing" }, 503);
+              return json({ ok: true, duplicate: true });
+            }
+            const claimed = await env.DB.prepare("SELECT attempts FROM telegram_update_receipts WHERE update_id = ?").bind(updateId).first();
+            if ((claimed?.attempts || 0) > 5) {
+              await env.DB.prepare("UPDATE telegram_update_receipts SET status = 'dead', last_error = 'attempt limit exceeded', updated_at = datetime('now') WHERE update_id = ?").bind(updateId).run();
+              await recordTelegramAudit(env, 'system', 'WEBHOOK_UPDATE_DEAD', 'telegram_update', updateId, 'Poison update dropped after 5 attempts');
+              return json({ ok: true, dead: true });
+            }
           }
           // Process inline so Telegram callback updates are not dropped when a Pages
           // invocation ends before a background waitUntil task is scheduled.
           await handleTelegramUpdate(update, env, ctx, url.origin);
+          if (updateId !== null) {
+            await env.DB.prepare("UPDATE telegram_update_receipts SET status = 'done', processed_at = datetime('now'), updated_at = datetime('now'), last_error = NULL WHERE update_id = ?").bind(updateId).run().catch(() => {});
+          }
           return json({ ok: true });
         } catch (e) {
           console.error("Telegram webhook error:", String(e?.message || e).slice(0, 300));
+          if (updateId !== null) {
+            await env.DB.prepare("UPDATE telegram_update_receipts SET status = 'failed', last_error = ?, updated_at = datetime('now') WHERE update_id = ?")
+              .bind(String(e?.message || e).slice(0, 300), updateId).run().catch(() => {});
+          }
           return json({ ok: false, error: "webhook processing failed" }, 500);
         }
       }
@@ -1159,6 +1332,9 @@ export async function onRequest(context) {
       if (path === "/api/telegram/setup-webhook" && method === "POST") {
         const admin = await getAuthenticatedAdmin(request, env);
         if (!admin) return json({ error: "অননুমোদিত অ্যাক্সেস" }, 401);
+        if (!isProductionOrigin(url.origin, env)) {
+          return json({ success: false, error: "Preview থেকে webhook সেট করা যাবে না — এতে production bot-এর webhook সরে যাবে। Production সাইট থেকে করুন।" }, 403);
+        }
 
         const host = url.origin;
         const webhookUrl = `${host}/api/telegram/webhook`;
@@ -1592,12 +1768,28 @@ export async function onRequest(context) {
             "SELECT status, COUNT(*) AS count FROM telegram_alert_deliveries GROUP BY status"
           ).all();
           const { results: failures } = await env.DB.prepare(
-            "SELECT request_id, admin_uid, attempt_count, last_error, last_attempt_at, next_attempt_at FROM telegram_alert_deliveries WHERE status = 'failed' ORDER BY last_attempt_at DESC LIMIT 20"
+            "SELECT request_id, admin_uid, status, attempt_count, last_error, last_attempt_at, next_attempt_at FROM telegram_alert_deliveries WHERE status IN ('failed', 'dead') ORDER BY last_attempt_at DESC LIMIT 20"
           ).all();
+          const statuses = Object.fromEntries((statusRows || []).map(row => [row.status, row.count]));
           return json({
-            statuses: Object.fromEntries((statusRows || []).map(row => [row.status, row.count])),
+            statuses,
+            dead: statuses.dead || 0,
             failures: failures || []
           });
+        }
+
+        if (path === "/api/admin/telegram-delivery/requeue" && method === "POST") {
+          await ensureTelegramTables(env);
+          const data = await request.json().catch(() => ({}));
+          const requestId = Number(data.request_id);
+          const adminUid = String(data.admin_uid || "");
+          if (!Number.isFinite(requestId) || !adminUid) return json({ error: "request_id ও admin_uid দরকার" }, 400);
+          const res = await env.DB.prepare(
+            "UPDATE telegram_alert_deliveries SET status = 'pending', attempt_count = 0, alerted_at = NULL, alert_attempts = 0, next_attempt_at = datetime('now') WHERE request_id = ? AND admin_uid = ? AND status IN ('failed', 'dead')"
+          ).bind(requestId, adminUid).run();
+          if (!(res?.meta?.changes > 0)) return json({ error: "Requeue করার মতো failed/dead delivery পাওয়া যায়নি" }, 404);
+          ctx.waitUntil(retryPendingTelegramDeliveries(env));
+          return json({ success: true, requeued: true });
         }
 
         if (path === "/api/admin/data" && method === "GET") {
@@ -1797,40 +1989,70 @@ export async function onRequest(context) {
 
         if (path === "/api/admin/settings" && method === "POST") {
           const data = await request.json();
-          const allowedKeys = new Set(['telegram_bot_token', 'telegram_admin_uids']);
-          for (const [key, value] of Object.entries(data)) {
-            if (!allowedKeys.has(key)) continue;
-            const existing = await env.DB.prepare("SELECT key FROM admin_settings WHERE key = ?").bind(key).first();
-            if (existing) {
-              await env.DB.prepare("UPDATE admin_settings SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key = ?").bind(String(value || ""), key).run();
+          const updates = {};
+          // Empty values never overwrite a saved token/uid list — an untouched
+          // password field in the admin UI must not wipe the bot config.
+          if (typeof data.telegram_bot_token === 'string' && data.telegram_bot_token.trim()) {
+            const tokenValue = data.telegram_bot_token.trim();
+            if (!/^\d+:[A-Za-z0-9_-]{30,}$/.test(tokenValue)) {
+              return json({ success: false, error: "বট টোকেনের ফরম্যাট ঠিক নেই।" }, 400);
+            }
+            updates.telegram_bot_token = tokenValue;
+          }
+          if (typeof data.telegram_admin_uids === 'string' && data.telegram_admin_uids.trim()) {
+            if (!parseTelegramAdminUids(data.telegram_admin_uids).length) {
+              return json({ success: false, error: "কমপক্ষে একটি বৈধ Telegram admin ID দিন।" }, 400);
+            }
+            updates.telegram_admin_uids = data.telegram_admin_uids.trim();
+          }
+          for (const [key, value] of Object.entries(updates)) {
+            await env.DB.prepare(
+              "INSERT INTO admin_settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP"
+            ).bind(key, value).run();
+          }
+
+          let webhook = { configured: false, skipped: true };
+          if (updates.telegram_bot_token) {
+            if (!isProductionOrigin(url.origin, env)) {
+              // Saved, but never point the production bot at a preview origin.
+              webhook = { configured: false, skipped: 'preview' };
             } else {
-              await env.DB.prepare("INSERT INTO admin_settings (key, value) VALUES (?, ?)").bind(key, String(value || "")).run();
+              try {
+                const webhookUrl = `${url.origin}/api/telegram/webhook`;
+                const secretRow = await env.DB.prepare("SELECT value FROM admin_settings WHERE key = ?").bind(TELEGRAM_WEBHOOK_SECRET_KEY).first();
+                const webhookSecret = env.TELEGRAM_WEBHOOK_SECRET || secretRow?.value || generateRandomToken(24);
+                if (!secretRow?.value && !env.TELEGRAM_WEBHOOK_SECRET) {
+                  await env.DB.prepare("INSERT OR REPLACE INTO admin_settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)").bind(TELEGRAM_WEBHOOK_SECRET_KEY, webhookSecret).run();
+                }
+                const tgRes = await telegramFetch(`https://api.telegram.org/bot${updates.telegram_bot_token}/setWebhook`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    url: webhookUrl,
+                    secret_token: webhookSecret,
+                    drop_pending_updates: false,
+                    allowed_updates: ["message", "callback_query"]
+                  })
+                });
+                const tgData = await tgRes.json().catch(() => ({}));
+                webhook = tgData.ok
+                  ? { configured: true }
+                  : { configured: false, error: String(tgData.description || `HTTP ${tgRes.status}`).slice(0, 200) };
+              } catch (e) {
+                console.error('Telegram webhook setup failed', String(e?.message || e).slice(0, 200));
+                webhook = { configured: false, error: 'webhook setup request failed' };
+              }
             }
           }
 
-          if (data.telegram_bot_token) {
-            try {
-              const host = url.origin;
-              const webhookUrl = `${host}/api/telegram/webhook`;
-              const secretRow = await env.DB.prepare("SELECT value FROM admin_settings WHERE key = ?").bind(TELEGRAM_WEBHOOK_SECRET_KEY).first();
-              const webhookSecret = env.TELEGRAM_WEBHOOK_SECRET || secretRow?.value || generateRandomToken(24);
-              if (!secretRow?.value && !env.TELEGRAM_WEBHOOK_SECRET) {
-                await env.DB.prepare("INSERT OR REPLACE INTO admin_settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)").bind(TELEGRAM_WEBHOOK_SECRET_KEY, webhookSecret).run();
-              }
-              await telegramFetch(`https://api.telegram.org/bot${data.telegram_bot_token}/setWebhook`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  url: webhookUrl,
-                  secret_token: webhookSecret,
-                  drop_pending_updates: false,
-                  allowed_updates: ["message", "callback_query"]
-                })
-              });
-            } catch (e) { console.error('Telegram webhook setup failed', e); }
-          }
-
-          return json({ success: true, message: "সেটিংস সংরক্ষিত হয়েছে!" });
+          return json({
+            success: true,
+            saved: Object.keys(updates),
+            webhook,
+            message: webhook.configured === false && webhook.error
+              ? "সেটিংস সংরক্ষিত হয়েছে, কিন্তু webhook সেট হয়নি।"
+              : "সেটিংস সংরক্ষিত হয়েছে!"
+          });
         }
 
         if (path === "/api/admin/change-password" && method === "POST") {
@@ -1876,6 +2098,9 @@ export async function onRequest(context) {
         }
 
         if (path === "/api/admin/test-telegram" && method === "POST") {
+          if (!isProductionOrigin(url.origin, env)) {
+            return json({ success: false, error: "Preview থেকে টেস্ট পাঠানো যাবে না — এতে production bot-এর webhook সরে যাবে।" }, 403);
+          }
           const tokenRes = await env.DB.prepare("SELECT value FROM admin_settings WHERE key = 'telegram_bot_token'").first();
           if (!tokenRes?.value) return json({ success: false, error: "টেলিগ্রাম বট টোকেন কনফিগার করা নেই।" }, 400);
           const uidRow = await env.DB.prepare("SELECT value FROM admin_settings WHERE key = 'telegram_admin_uids'").first();
