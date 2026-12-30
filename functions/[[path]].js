@@ -572,7 +572,7 @@ async function alertDeadTelegramDeliveries(env) {
     const recipients = uids.filter(uid => String(uid) !== String(row.admin_uid));
     let delivered = false;
     if (token && recipients.length) {
-      const text = tgHeader("⚠️", "Alert পৌঁছায়নি — ব্যবস্থা নিন") + `\n🧾 <b>আবেদন:</b> #${row.request_id}\n👤 <b>Admin:</b> <code>${escapeHtml(row.admin_uid)}</code>\n🔁 <b>চেষ্টা:</b> ৫ বার ব্যর্থ\n❌ <b>কারণ:</b> ${escapeHtml(String(row.last_error || 'অজানা').slice(0, 180))}\n${TG_DIVIDER}\n<i>Admin panel থেকে এই alert আবার পাঠানো (requeue) যাবে।</i>`;
+      const text = tgHeader("⚠️", "Alert পৌঁছায়নি") + "\n" + tgBox([`🧾 আবেদন: <b>#${row.request_id}</b>`, `👤 Admin: <code>${escapeHtml(row.admin_uid)}</code>`, `🔁 চেষ্টা: ৫ বার ব্যর্থ`, `❌ কারণ: ${escapeHtml(truncateTelegramText(row.last_error || 'অজানা', 24))}`, `<i>Admin panel থেকে requeue করুন।</i>`]);
       for (const uid of recipients) {
         const res = await tgSendMessage(token, uid, text).catch(() => null);
         if (res?.ok) { delivered = true; break; }
@@ -1084,10 +1084,11 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
         env.DB.prepare("SELECT COUNT(*) AS c FROM blood_requests WHERE COALESCE(status_norm, LOWER(TRIM(status))) IN ('pending', 'matched') AND LOWER(COALESCE(urgency, 'urgent')) = 'urgent'").first(),
         env.DB.prepare("SELECT COUNT(*) AS c FROM donors WHERE deleted_at IS NULL AND is_active = 1 AND (is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now')))").first()
       ]);
-      const text = tgHeader("👋", "স্বাগতম, Admin") + `\n` +
-        `🚨 জরুরি আবেদন: <b>${tgBnNum(urgentRes?.c || 0)}টি</b>   •   📋 Pending: <b>${tgBnNum(pendingRes?.c || 0)}টি</b>\n` +
-        `✅ প্রস্তুত ডোনার: <b>${tgBnNum(readyRes?.c || 0)} জন</b>\n${TG_DIVIDER}\n` +
-        `<i>কী করতে চান, নিচ থেকে বেছে নিন 👇</i>`;
+      const text = tgHeader("👋", "স্বাগতম, Admin") + "\n" + tgBox([
+        `🚨 জরুরি আবেদন: <b>${tgBnNum(urgentRes?.c || 0)}টি</b>`,
+        `📋 Pending আবেদন: <b>${tgBnNum(pendingRes?.c || 0)}টি</b>`,
+        `✅ প্রস্তুত ডোনার: <b>${tgBnNum(readyRes?.c || 0)} জন</b>`
+      ]) + `\n<i>কী করতে চান, বেছে নিন 👇</i>`;
       return tgSendOrEdit(token, targetChatId, targetMsgId, text, getMainAdminKeyboard(), isCb);
     };
 
@@ -1103,12 +1104,14 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
       const avail = availRes?.count || 0;
       const onHold = total - avail;
 
-      const text = tgHeader("📊", "পরিসংখ্যান") + `\n` +
-        `👥 মোট নিবন্ধিত ডোনার: <b>${tgBnNum(total)} জন</b>\n` +
-        `✅ রক্তদানে প্রস্তুত: <b>${tgBnNum(avail)} জন</b>\n` +
-        `⏸️ বিশ্রামে / নিষ্ক্রিয়: <b>${tgBnNum(onHold)} জন</b>\n${TG_DIVIDER}\n` +
-        `📋 মোট রক্তের আবেদন: <b>${tgBnNum(reqRes?.count || 0)}টি</b>\n` +
-        `⏳ অপেক্ষমাণ আবেদন: <b>${tgBnNum(pendingRes?.count || 0)}টি</b>`;
+      const text = tgHeader("📊", "পরিসংখ্যান") + "\n" + tgBox([
+        `👥 মোট ডোনার: <b>${tgBnNum(total)} জন</b>`,
+        `✅ প্রস্তুত: <b>${tgBnNum(avail)} জন</b>`,
+        `⏸️ বিশ্রামে: <b>${tgBnNum(onHold)} জন</b>`
+      ]) + "\n" + tgBox([
+        `📋 মোট আবেদন: <b>${tgBnNum(reqRes?.count || 0)}টি</b>`,
+        `⏳ অপেক্ষমাণ: <b>${tgBnNum(pendingRes?.count || 0)}টি</b>`
+      ]);
 
       const kb = [
         [{ text: "🩸 গ্রুপ অনুযায়ী ডোনার দেখুন", callback_data: "cb:groups" }],
@@ -1127,14 +1130,19 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
         env.DB.prepare("SELECT COUNT(*) AS c FROM telegram_request_claims c JOIN blood_requests r ON r.id = c.request_id WHERE COALESCE(r.status_norm, LOWER(TRIM(r.status))) IN ('pending', 'matched')").first(),
         env.DB.prepare("SELECT blood_group, COUNT(*) AS c FROM donors WHERE is_active = 1 AND (is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) GROUP BY blood_group ORDER BY c DESC").all()
       ]);
-      const groupLine = (groups.results || []).slice(0, 8).map(g => `${escapeHtml(g.blood_group)}: <b>${g.c}</b>`).join('  •  ') || 'এখনও কোনো ডাটা নেই';
-      const text = tgHeader("⚡", "অপারেশন ড্যাশবোর্ড") + `\n` +
-        `🚨 জরুরি Pending: <b>${tgBnNum(urgent?.c || 0)}টি</b>\n` +
-        `📋 মোট সক্রিয় আবেদন: <b>${tgBnNum(pending?.c || 0)}টি</b>\n` +
-        `🙋 Claim করা আবেদন: <b>${tgBnNum(claims?.c || 0)}টি</b>\n${TG_DIVIDER}\n` +
-        `📅 আজকের নতুন আবেদন: <b>${tgBnNum(today?.c || 0)}টি</b>\n` +
-        `✅ আজ সম্পন্ন: <b>${tgBnNum(fulfilled?.c || 0)}টি</b>\n${TG_DIVIDER}\n` +
-        `🩸 <b>প্রস্তুত ডোনার (গ্রুপ অনুযায়ী)</b>\n${groupLine}`;
+      const groupRows = (groups.results || []).slice(0, 8);
+      const groupLines = [];
+      for (let i = 0; i < groupRows.length; i += 2) {
+        groupLines.push(groupRows.slice(i, i + 2).map(g => `🩸 ${escapeHtml(g.blood_group)}: <b>${tgBnNum(g.c)}</b>`).join('  •  '));
+      }
+      const text = tgHeader("⚡", "অপারেশন ড্যাশবোর্ড") + "\n" + tgBox([
+        `🚨 জরুরি Pending: <b>${tgBnNum(urgent?.c || 0)}টি</b>`,
+        `📋 সক্রিয় আবেদন: <b>${tgBnNum(pending?.c || 0)}টি</b>`,
+        `🙋 Claim করা: <b>${tgBnNum(claims?.c || 0)}টি</b>`
+      ]) + "\n" + tgBox([
+        `📅 আজ নতুন: <b>${tgBnNum(today?.c || 0)}টি</b>`,
+        `✅ আজ সম্পন্ন: <b>${tgBnNum(fulfilled?.c || 0)}টি</b>`
+      ]) + "\n" + tgBox([`🩸 <b>প্রস্তুত ডোনার — গ্রুপ</b>`, ...(groupLines.length ? groupLines : ['এখনও কোনো ডাটা নেই'])]);
       const kb = [
         [{ text: '🚨 Pending আবেদন দেখুন', callback_data: 'cb:pending' }, { text: '📊 পরিসংখ্যান', callback_data: 'cb:stats' }],
         [{ text: '🧾 Admin কার্যকলাপ', callback_data: 'cb:audit' }],
@@ -1144,24 +1152,38 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
     };
 
     const renderAudit = async (targetChatId, targetMsgId, isCb) => {
-      const { results } = await env.DB.prepare("SELECT admin_uid, action, entity_type, entity_id, details, created_at FROM telegram_admin_audit ORDER BY id DESC LIMIT 10").all();
+      const { results } = await env.DB.prepare("SELECT admin_uid, action, entity_type, entity_id, details, created_at FROM telegram_admin_audit ORDER BY id DESC LIMIT 5").all();
       const rows = results || [];
-      const text = tgHeader("🧾", "Admin কার্যকলাপ", "<i>সাম্প্রতিক ১০টি কাজ</i>") + `\n` + (rows.length ? rows.map((r, i) => `${tgBnNum(i + 1)}. <b>${escapeHtml(r.action)}</b>${r.entity_id ? ` — #${r.entity_id}` : ''}\n   👤 Admin <code>${escapeHtml(r.admin_uid)}</code> • 🕒 ${escapeHtml(r.created_at || '')}${r.details ? `\n   📝 ${escapeHtml(r.details)}` : ''}`).join('\n\n') : 'এখনও কোনো কার্যকলাপের রেকর্ড নেই।');
+      const text = tgHeader("🧾", "Admin কার্যকলাপ", "<i>সাম্প্রতিক ৫টি কাজ</i>") + "\n" + (rows.length ? rows.map((r, i) => tgBox([`${tgBnNum(i + 1)}. <b>${escapeHtml(truncateTelegramText(r.action, 24))}</b>${r.entity_id ? ` — #${r.entity_id}` : ''}`, `👤 Admin: <code>${escapeHtml(r.admin_uid)}</code>`, `🕒 ${escapeHtml(truncateTelegramText(r.created_at || '', 20))}`, r.details ? `📝 ${escapeHtml(truncateTelegramText(r.details, 24))}` : ''])).join("\n") : tgBox(['এখনও কোনো রেকর্ড নেই।']));
       return tgSendOrEdit(token, targetChatId, targetMsgId, text, [[{ text: '🔄 হালনাগাদ করুন', callback_data: 'cb:audit' }, { text: '⚡ ড্যাশবোর্ড', callback_data: 'cb:ops' }], tgBackRow()], isCb);
     };
 
     const renderHelp = async (targetChatId, targetMsgId, isCb) => {
-      const text = tgHeader("ℹ️", "নির্দেশিকা") + `\n` +
-        `📋 <b>Pending</b> → আবেদন খুলুন → 🙋 দায়িত্ব নিন → 🩸 ম্যাচিং ডোনারকে কল করুন → ✅ সম্পন্ন করুন।\n` +
-        `💉 <b>রক্তদান সম্পন্ন</b> → ডোনারের মোবাইল নম্বর পাঠান → নিশ্চিত করুন।\n` +
-        `🔍 <b>ডোনার খুঁজুন</b> → নাম, নম্বর, জেলা বা গ্রুপ (যেমন <code>A+</code>) লিখুন।\n${TG_DIVIDER}\n` +
-        `/start মেনু • /stats পরিসংখ্যান • /groups গ্রুপের ডোনার`;
+      const text = tgHeader("ℹ️", "নির্দেশিকা") + "\n" + tgBox([
+        `📋 <b>Pending আবেদন</b>`,
+        `১. আবেদন খুলুন`,
+        `২. 🙋 দায়িত্ব নিন`,
+        `৩. 🩸 ডোনারকে কল করুন`,
+        `৪. ✅ সম্পন্ন করুন`
+      ]) + "\n" + tgBox([
+        `💉 <b>রক্তদান সম্পন্ন</b>`,
+        `ডোনারের নম্বর পাঠান`,
+        `তারপর নিশ্চিত করুন`
+      ]) + "\n" + tgBox([
+        `🔍 <b>ডোনার খুঁজুন</b>`,
+        `নাম / নম্বর / জেলা`,
+        `বা গ্রুপ: <code>A+</code>`
+      ]) + "\n" + tgBox([
+        `/start — মূল মেনু`,
+        `/stats — পরিসংখ্যান`,
+        `/groups — গ্রুপের ডোনার`
+      ]);
       return tgSendOrEdit(token, targetChatId, targetMsgId, text, [[{ text: '📋 Pending', callback_data: 'cb:pending' }], tgBackRow()], isCb);
     };
 
     const renderRequestDetails = async (targetChatId, targetMsgId, requestId, adminUid, isCb) => {
       const req = await env.DB.prepare("SELECT id, patient_name, blood_group, units, hospital_name, district, thana, location, contact_phone, urgency, needed_by, note, status, requester_name, requester_current_address, hemoglobin, hemoglobin_unknown, created_at FROM blood_requests WHERE id = ?").bind(requestId).first();
-      if (!req) return tgSendOrEdit(token, targetChatId, targetMsgId, tgHeader('❌', 'আবেদনটি পাওয়া যায়নি') + '\n<i>হয়তো এটি মুছে গেছে বা নম্বরটি ভুল।</i>', [[{ text: '📋 Pending আবেদন', callback_data: 'cb:pending' }], tgBackRow()], isCb);
+      if (!req) return tgSendOrEdit(token, targetChatId, targetMsgId, tgHeader('❌', 'আবেদনটি পাওয়া যায়নি') + '\n' + tgBox(['<i>মুছে গেছে বা নম্বর ভুল।</i>']), [[{ text: '📋 Pending আবেদন', callback_data: 'cb:pending' }], tgBackRow()], isCb);
       const claim = await env.DB.prepare("SELECT admin_uid, claimed_at FROM telegram_request_claims WHERE request_id = ?").bind(requestId).first();
       const status = String(req.status || 'Pending');
       const reqPhoneClean = String(req.contact_phone || '').replace(/[^0-9]/g, '');
@@ -1189,7 +1211,7 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
     };
 
     const renderGroups = async (targetChatId, targetMsgId, isCb) => {
-      const text = tgHeader("🩸", "গ্রুপ অনুযায়ী ডোনার", "<i>কোন গ্রুপের প্রস্তুত ডোনার দেখতে চান?</i>");
+      const text = tgHeader("🩸", "গ্রুপ অনুযায়ী ডোনার") + "\n" + tgBox([`<i>কোন গ্রুপ দেখতে চান?</i>`]);
       const kb = [
         [
           { text: "🩸 A+", callback_data: "cb:grp:A+" },
@@ -1226,23 +1248,23 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
         await env.DB.prepare("INSERT OR REPLACE INTO bot_admin_states (admin_uid, state, data, updated_at) VALUES (?, 'donation_phone', '', datetime('now'))").bind(String(stateKey)).run();
       } catch (stateError) {
         console.error("Telegram donation state error:", stateError);
-        return tgSendOrEdit(token, targetChatId, targetMsgId, tgHeader("⚠️", "সাময়িক সমস্যা হয়েছে") + "\n<i>অনুগ্রহ করে আবার চেষ্টা করুন।</i>", [[{ text: "🔄 আবার চেষ্টা করুন", callback_data: "cb:mark_donation" }], tgBackRow()], isCb);
+        return tgSendOrEdit(token, targetChatId, targetMsgId, tgHeader("⚠️", "সাময়িক সমস্যা হয়েছে") + "\n" + tgBox(['<i>আবার চেষ্টা করুন।</i>']), [[{ text: "🔄 আবার চেষ্টা করুন", callback_data: "cb:mark_donation" }], tgBackRow()], isCb);
       }
-      const text = tgHeader("💉", "রক্তদান সম্পন্ন করুন", "<i>ধাপ ১/২ — ডোনার শনাক্তকরণ</i>") + "\n📱 ডোনারের নিবন্ধিত <b>১১ ডিজিটের মোবাইল নম্বর</b> পাঠান।\n<i>যেমন: <code>01712345678</code></i>\n\nপরের ধাপে নাম ও গ্রুপ দেখিয়ে নিশ্চিতকরণ চাওয়া হবে।";
+      const text = tgHeader("💉", "রক্তদান সম্পন্ন করুন", "<i>ধাপ ১/২</i>") + "\n" + tgBox([`📱 ডোনারের মোবাইল নম্বর পাঠান`, `<b>১১ ডিজিটের</b> নম্বর`, `<i>যেমন: <code>01712345678</code></i>`, `পরের ধাপে নিশ্চিতকরণ`]);
       const kb = [[{ text: "❌ বাতিল করুন", callback_data: "cb:don_cancel" }], tgBackRow()];
       return tgSendOrEdit(token, targetChatId, targetMsgId, text, kb, isCb);
     };
 
     const renderDonorSearch = async (targetChatId, targetMsgId, isCb) => {
       await env.DB.prepare("INSERT OR REPLACE INTO bot_admin_states (admin_uid, state, data, updated_at) VALUES (?, 'donor_search', '', datetime('now'))").bind(String(targetChatId)).run();
-      const text = tgHeader("🔍", "ডোনার খুঁজুন") + "\nপরের মেসেজে <b>নাম, মোবাইল নম্বর, জেলা, এলাকা</b> বা <b>রক্তের গ্রুপ</b> লিখে পাঠান।\n<i>যেমন: <code>A+</code>  •  <code>017</code>  •  <code>রংপুর</code></i>";
+      const text = tgHeader("🔍", "ডোনার খুঁজুন") + "\n" + tgBox([`পরের মেসেজে লিখুন:`, `👤 নাম / 📞 নম্বর`, `📍 জেলা / এলাকা`, `🩸 গ্রুপ: <code>A+</code>`, `<i>যেমন: <code>017</code> • <code>রংপুর</code></i>`]);
       const kb = [[{ text: "🩸 গ্রুপ অনুযায়ী তালিকা", callback_data: "cb:groups" }], tgBackRow()];
       return tgSendOrEdit(token, targetChatId, targetMsgId, text, kb, isCb);
     };
 
     const renderMatches = async (targetChatId, targetMsgId, requestId, isCb, page = 1) => {
       const req = await env.DB.prepare("SELECT blood_group, district FROM blood_requests WHERE id = ?").bind(requestId).first();
-      if (!req) return tgSendOrEdit(token, targetChatId, targetMsgId, tgHeader("❌", "আবেদনটি পাওয়া যায়নি"), [[{ text: "📋 Pending", callback_data: "cb:pending" }], tgBackRow()], isCb);
+      if (!req) return tgSendOrEdit(token, targetChatId, targetMsgId, tgHeader("❌", "আবেদনটি পাওয়া যায়নি") + "\n" + tgBox(['<i>মুছে গেছে বা নম্বর ভুল।</i>']), [[{ text: "📋 Pending", callback_data: "cb:pending" }], tgBackRow()], isCb);
       const limit = 5;
       const match = await compatibleDonorMatch(env, req.blood_group);
       const countRow = await env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${match.where}`).bind(...match.whereBinds).first();
@@ -1252,7 +1274,7 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
       const offset = (safePage - 1) * limit;
       const donorRows = await env.DB.prepare(`SELECT name, blood_group, blood_group_norm, phone, area, thana, district, total_donations, ${match.isCompatibleSql} AS is_compatible FROM donors WHERE ${match.where} ORDER BY ${match.rankSql} ASC, CASE WHEN district = ? THEN 0 ELSE 1 END, id DESC LIMIT ? OFFSET ?`).bind(match.exact, ...match.whereBinds, ...match.rankBinds, req.district, limit, offset).all();
       const donors = donorRows.results || [];
-      const text = tgHeader("🩸", `ম্যাচিং ডোনার #${requestId}`, `<i>প্রয়োজন <b>${escapeHtml(req.blood_group)}</b> • ${escapeHtml(req.district || '')} • মোট ${tgBnNum(total)} জন • পৃষ্ঠা ${tgBnNum(safePage)}/${tgBnNum(totalPages)}</i>`) + "\n" +
+      const text = tgHeader("🩸", `ম্যাচিং ডোনার #${requestId}`, `<i>প্রয়োজন ${escapeHtml(req.blood_group)} • মোট ${tgBnNum(total)} জন</i>`) + "\n" +
         (donors.length ? donors.map((d, i) => formatTelegramDonor(d, offset + i + 1, false, req.blood_group)).join("\n") : "⚠️ <b>প্রস্তুত ডোনার নেই।</b>");
       const nav = [];
       if (safePage > 1) nav.push({ text: "⬅️ আগের", callback_data: `cb:req:${requestId}:view:${safePage - 1}` });
@@ -1340,7 +1362,7 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
             await recordTelegramAudit(env, fromId, 'CLAIM_REQUEST', 'blood_request', requestId, 'Request claimed from Telegram');
             await renderRequestDetails(chatId, messageId, requestId, fromId, true);
           } else {
-            await tgSendOrEdit(token, chatId, messageId, tgHeader('👤', 'ইতিমধ্যে দায়িত্ব নেওয়া হয়েছে') + '\n<i>অন্য একজন Admin এই আবেদনটি claim করেছেন। বিস্তারিত দেখে সমন্বয় করুন।</i>', [[{ text: '🧾 বিস্তারিত দেখুন', callback_data: `cb:req:${requestId}:details` }], [{ text: '📋 Pending আবেদন', callback_data: 'cb:pending' }], tgBackRow()], true);
+            await tgSendOrEdit(token, chatId, messageId, tgHeader('👤', 'ইতিমধ্যে দায়িত্ব নেওয়া হয়েছে') + '\n' + tgBox(['<i>অন্য Admin claim করেছেন।</i>', '<i>বিস্তারিত দেখে সমন্বয় করুন।</i>']), [[{ text: '🧾 বিস্তারিত দেখুন', callback_data: `cb:req:${requestId}:details` }], [{ text: '📋 Pending আবেদন', callback_data: 'cb:pending' }], tgBackRow()], true);
           }
           return;
         }
@@ -1356,14 +1378,14 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
           await env.DB.prepare("UPDATE blood_requests SET status = ?, status_norm = ? WHERE id = ?").bind(action, normalizeStatus(action), requestId).run();
           await recordTelegramAudit(env, fromId, `STATUS_${action.toUpperCase()}`, 'blood_request', requestId, `${previous?.status || 'unknown'} -> ${action}`);
           if (publicOrigin) invalidatePublicStatsCache(publicOrigin, ctx);
-          await tgSendOrEdit(token, chatId, messageId, tgHeader('✅', 'অবস্থা হালনাগাদ হয়েছে') + `\n🧾 আবেদন <b>#${requestId}</b> এখন: <b>${tgStatusBn(action)}</b>`, [[{ text: "🧾 বিস্তারিত দেখুন", callback_data: `cb:req:${requestId}:details` }], [{ text: "📋 Pending আবেদন", callback_data: "cb:pending" }, { text: "🏠 মূল মেনু", callback_data: "cb:menu" }]], true);
+          await tgSendOrEdit(token, chatId, messageId, tgHeader('✅', 'অবস্থা হালনাগাদ হয়েছে') + "\n" + tgBox([`🧾 আবেদন: <b>#${requestId}</b>`, `📌 এখন: <b>${tgStatusBn(action)}</b>`]), [[{ text: "🧾 বিস্তারিত দেখুন", callback_data: `cb:req:${requestId}:details` }], [{ text: "📋 Pending আবেদন", callback_data: "cb:pending" }, { text: "🏠 মূল মেনু", callback_data: "cb:menu" }]], true);
           return;
         }
       }
 
       if (data === "cb:don_cancel") {
         await env.DB.prepare("DELETE FROM bot_admin_states WHERE admin_uid = ?").bind(String(fromId)).run();
-        await tgSendOrEdit(token, chatId, messageId, tgHeader("↩️", "বাতিল করা হয়েছে") + "\n<i>কোনো তথ্য বদলানো হয়নি।</i>", [tgBackRow()], true);
+        await tgSendOrEdit(token, chatId, messageId, tgHeader("↩️", "বাতিল করা হয়েছে") + "\n" + tgBox(['<i>কোনো তথ্য বদলানো হয়নি।</i>']), [tgBackRow()], true);
         return;
       }
 
@@ -1378,12 +1400,12 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
           "DELETE FROM bot_admin_states WHERE admin_uid = ? AND state = 'donation_confirm' AND data = ?"
         ).bind(String(fromId), JSON.stringify({ donor_id: Number(donorId), nonce })).run();
         if (!(consumed?.meta?.changes > 0)) {
-          await tgSendOrEdit(token, chatId, messageId, tgHeader("ℹ️", "ইতিমধ্যে প্রসেস হয়েছে") + "\n<i>এই নিশ্চিতকরণের মেয়াদ শেষ বা আগেই ব্যবহৃত — ডোনারের তথ্য আবার বদলানো হয়নি।</i>", [tgBackRow()], true);
+          await tgSendOrEdit(token, chatId, messageId, tgHeader("ℹ️", "ইতিমধ্যে প্রসেস হয়েছে") + "\n" + tgBox(['<i>নিশ্চিতকরণ আগেই ব্যবহৃত।</i>', '<i>তথ্য আবার বদলানো হয়নি।</i>']), [tgBackRow()], true);
           return;
         }
         const donor = await env.DB.prepare("SELECT id, name, blood_group, gender, is_available FROM donors WHERE id = ?").bind(donorId).first();
         if (!donor) {
-          await tgSendOrEdit(token, chatId, messageId, tgHeader("❌", "ডোনার পাওয়া যায়নি"), [tgBackRow()], true);
+          await tgSendOrEdit(token, chatId, messageId, tgHeader("❌", "ডোনার পাওয়া যায়নি") + "\n" + tgBox(['<i>আবার খুঁজে দেখুন।</i>']), [tgBackRow()], true);
           return;
         }
         // Second layer: one donation event per donor per day, enforced by a
@@ -1392,7 +1414,7 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
           "INSERT OR IGNORE INTO donation_events (donor_id, donation_date, admin_uid) VALUES (?, date('now'), ?)"
         ).bind(donor.id, String(fromId)).run();
         if (!(event?.meta?.changes > 0)) {
-          await tgSendOrEdit(token, chatId, messageId, tgHeader("ℹ️", "আজকের রক্তদান আগেই সংরক্ষিত") + `\n👤 <b>${escapeHtml(donor.name)}</b> — আবার count করা হয়নি।`, [tgBackRow()], true);
+          await tgSendOrEdit(token, chatId, messageId, tgHeader("ℹ️", "আজকের রক্তদান আগেই সংরক্ষিত") + "\n" + tgBox([`👤 <b>${escapeHtml(truncateTelegramText(donor.name, 24))}</b>`, `<i>আবার count করা হয়নি।</i>`]), [tgBackRow()], true);
           return;
         }
         const isFemale = /female|মহিলা|নারী|মেয়ে|মেয়ে/i.test(String(donor.gender || ''));
@@ -1404,7 +1426,7 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
         await env.DB.prepare("UPDATE donors SET total_donations = COALESCE(total_donations, 0) + 1, last_donation_date = date('now'), next_available_date = ?, is_available = 0, updated_at = datetime('now') WHERE id = ?").bind(nextDate, donorId).run();
         await recordTelegramAudit(env, fromId, 'DONATION_COMPLETE', 'donor', donorId, `${donor.name} • ${donor.blood_group} • ${months} months unavailable`);
         if (publicOrigin) invalidatePublicStatsCache(publicOrigin, ctx);
-        await tgSendOrEdit(token, chatId, messageId, tgHeader("🎉", "রক্তদান সম্পন্ন — ধন্যবাদ!") + `\n👤 <b>${escapeHtml(donor.name)}</b>  •  🩸 <b>${escapeHtml(donor.blood_group)}</b>\n✅ আজকের রক্তদান সংরক্ষিত হয়েছে\n⏸️ বিশ্রাম: <b>${tgBnNum(months)} মাস</b>\n🟢 আবার রক্ত দিতে পারবেন: <b>${nextDateBn}</b>`, [[{ text: "💉 আরেকজনের রক্তদান সম্পন্ন করুন", callback_data: "cb:mark_donation" }], tgBackRow()], true);
+        await tgSendOrEdit(token, chatId, messageId, tgHeader("🎉", "রক্তদান সম্পন্ন — ধন্যবাদ!") + "\n" + tgBox([`👤 <b>${escapeHtml(truncateTelegramText(donor.name, 24))}</b>`, `🩸 গ্রুপ: <b>${escapeHtml(donor.blood_group)}</b>`, `✅ আজকের দান সংরক্ষিত`, `⏸️ বিশ্রাম: <b>${tgBnNum(months)} মাস</b>`, `🟢 আবার পারবেন: <b>${nextDateBn}</b>`]), [[{ text: "💉 আরেকজনের রক্তদান সম্পন্ন করুন", callback_data: "cb:mark_donation" }], tgBackRow()], true);
         return;
       }
 
@@ -1479,18 +1501,18 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
       if (['donation_phone', 'waiting_for_donation_phone', 'waiting_for_phone'].includes(stateRow?.state) && text && !text.startsWith('/')) {
         const cleanPhone = normalizePhone(text);
         if (!isValidPhone(cleanPhone)) {
-          await tgSendMessage(token, chatId, tgHeader("⚠️", "নম্বরটি সঠিক নয়") + "\n📱 <b>১১ ডিজিটের</b> মোবাইল নম্বর পাঠান।\n<i>যেমন: <code>01712345678</code></i>", [[{ text: "❌ বাতিল করুন", callback_data: "cb:don_cancel" }]]);
+          await tgSendMessage(token, chatId, tgHeader("⚠️", "নম্বরটি সঠিক নয়") + "\n" + tgBox(['📱 <b>১১ ডিজিটের</b> নম্বর পাঠান', '<i>যেমন: <code>01712345678</code></i>']), [[{ text: "❌ বাতিল করুন", callback_data: "cb:don_cancel" }]]);
           return;
         }
         const donor = await env.DB.prepare("SELECT id, name, blood_group, gender, is_available, next_available_date FROM donors WHERE phone = ?").bind(cleanPhone).first();
         if (!donor) {
-          await tgSendMessage(token, chatId, tgHeader("❌", "ডোনার পাওয়া যায়নি") + "\n<i>এই নম্বরে কোনো নিবন্ধিত ডোনার নেই। নম্বরটি যাচাই করে আবার পাঠান।</i>", [[{ text: "🔄 আবার চেষ্টা করুন", callback_data: "cb:mark_donation" }], [{ text: "❌ বাতিল করুন", callback_data: "cb:don_cancel" }]]);
+          await tgSendMessage(token, chatId, tgHeader("❌", "ডোনার পাওয়া যায়নি") + "\n" + tgBox(['<i>এই নম্বরে ডোনার নেই।</i>', '<i>যাচাই করে আবার পাঠান।</i>']), [[{ text: "🔄 আবার চেষ্টা করুন", callback_data: "cb:mark_donation" }], [{ text: "❌ বাতিল করুন", callback_data: "cb:don_cancel" }]]);
           return;
         }
         const confirmNonce = generateRandomToken(8);
         await env.DB.prepare("INSERT OR REPLACE INTO bot_admin_states (admin_uid, state, data, updated_at) VALUES (?, 'donation_confirm', ?, datetime('now'))").bind(String(fromId), JSON.stringify({ donor_id: donor.id, nonce: confirmNonce })).run();
         const genderText = /female|মহিলা|নারী|মেয়ে|মেয়ে/i.test(String(donor.gender || '')) ? 'নারী' : 'পুরুষ';
-        await tgSendMessage(token, chatId, tgHeader("🔎", "ডোনার পাওয়া গেছে", "<i>ধাপ ২/২ — নিশ্চিতকরণ</i>") + `\n👤 <b>নাম:</b> ${escapeHtml(donor.name)}\n🩸 <b>গ্রুপ:</b> ${escapeHtml(donor.blood_group)}   •   ⚧ <b>লিঙ্গ:</b> ${genderText}\n📞 <b>মোবাইল:</b> <code>${escapeHtml(cleanPhone)}</code>\n${TG_DIVIDER}\n❓ <b>নিশ্চিত তো — এই ডোনার আজ রক্ত দিয়েছেন?</b>`, [[{ text: "✅ হ্যাঁ, নিশ্চিত করুন", callback_data: `cb:don_confirm:${donor.id}:${confirmNonce}` }, { text: "❌ না, বাতিল", callback_data: "cb:don_cancel" }]]);
+        await tgSendMessage(token, chatId, tgHeader("🔎", "ডোনার পাওয়া গেছে", "<i>ধাপ ২/২</i>") + "\n" + tgBox([`👤 নাম: <b>${escapeHtml(truncateTelegramText(donor.name, 24))}</b>`, `🩸 গ্রুপ: <b>${escapeHtml(donor.blood_group)}</b>`, `⚧ লিঙ্গ: ${genderText}`, `📞 <code>${escapeHtml(cleanPhone)}</code>`]) + `\n❓ <b>আজ রক্ত দিয়েছেন তো?</b>`, [[{ text: "✅ হ্যাঁ, নিশ্চিত করুন", callback_data: `cb:don_confirm:${donor.id}:${confirmNonce}` }, { text: "❌ না, বাতিল", callback_data: "cb:don_cancel" }]]);
         return;
       }
 
@@ -1505,7 +1527,7 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
         const searchBinds = phonePrefix ? [sq.phone, sq.phone + '~'] : [`%${sq.text}%`];
         const { results } = await env.DB.prepare(`SELECT name, blood_group, blood_group_norm, phone, district, area, thana, total_donations FROM donors WHERE deleted_at IS NULL AND (${searchSql} OR COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ?) ORDER BY id DESC LIMIT 5`).bind(...searchBinds, normalizeBloodGroup(term)).all();
         const rows = results || [];
-        const textOut = rows.length ? tgHeader("🔍", "খোঁজার ফলাফল", `<i>“${escapeHtml(term)}” — ${tgBnNum(rows.length)} জন ডোনার পাওয়া গেছে</i>`) + "\n\n" + rows.map((d, i) => formatTelegramDonor(d, i + 1, false)).join("\n") : tgHeader("⚠️", "কোনো ডোনার পাওয়া যায়নি") + `\n<i>“${escapeHtml(term)}” দিয়ে কিছু মেলেনি। বানান বা নম্বর যাচাই করে আবার খুঁজুন।</i>`;
+        const textOut = rows.length ? tgHeader("🔍", "খোঁজার ফলাফল", `<i>“${escapeHtml(truncateTelegramText(term, 16))}” • ${tgBnNum(rows.length)} জন</i>`) + "\n" + rows.map((d, i) => formatTelegramDonor(d, i + 1, false)).join("\n") : tgHeader("⚠️", "কোনো ডোনার পাওয়া যায়নি") + "\n" + tgBox([`<i>“${escapeHtml(truncateTelegramText(term, 20))}” মেলেনি।</i>`, '<i>বানান যাচাই করে খুঁজুন।</i>']);
         await tgSendMessage(token, chatId, textOut, [[{ text: "🔍 আবার খুঁজুন", callback_data: "cb:donor_search" }], tgBackRow()]);
         return;
       }
@@ -1554,7 +1576,7 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
       // Unknown command/text: guide the admin instead of staying silent.
       if (text) {
         await tgSendMessage(token, chatId,
-          tgHeader("🤔", "বুঝতে পারিনি") + "\n<i>নিচের বাটন ব্যবহার করুন, অথবা কমান্ড লিখুন:</i>\n/start — মূল মেনু  •  /help — নির্দেশিকা\n/stats — পরিসংখ্যান  •  /groups — গ্রুপের ডোনার",
+          tgHeader("🤔", "বুঝতে পারিনি") + "\n" + tgBox(['<i>নিচের বাটন ব্যবহার করুন</i>', '/start — মূল মেনু', '/help — নির্দেশিকা', '/stats — পরিসংখ্যান', '/groups — গ্রুপের ডোনার']),
           [[{ text: "🏠 মূল মেনু", callback_data: "cb:menu" }, { text: "ℹ️ নির্দেশিকা", callback_data: "cb:help" }]]);
       }
       return;
