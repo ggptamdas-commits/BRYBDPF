@@ -12,7 +12,8 @@
     "sync:html": "node scripts/sync-html.mjs",
     "check:source": "node scripts/sync-html.mjs --check",
     "test:smoke": "node scripts/production-smoke.mjs",
-    "build": "node scripts/build-assets.mjs"
+    "build": "node scripts/build-assets.mjs",
+    "prepare": "node scripts/build-assets.mjs"
   },
   "keywords": [
     "blood-donation",
