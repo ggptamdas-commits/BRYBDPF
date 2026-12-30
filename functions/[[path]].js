@@ -1279,6 +1279,12 @@ export async function onRequest(context) {
 
       if (method === "OPTIONS") return json({ ok: true });
 
+      // Never serve repo internals; only allowlisted assets are published.
+      if (/^\/(src|scripts|migrations|cron|functions|android-apk|\.github)\//.test(path) ||
+          /\.(sql|toml|md)$/.test(path) || path === "/package.json" || path === "/package-lock.json") {
+        return json({ error: "Not found" }, 404);
+      }
+
       if (path.startsWith('/api/')) await ensureOptionalFields(env);
 
       if (path === "/api/telegram/webhook" && method === "POST") {
