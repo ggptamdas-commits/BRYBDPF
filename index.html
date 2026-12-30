@@ -666,9 +666,7 @@
             });
             if (formId === 'blood-request-form') { updateDistrictOptions('req-division', 'req-district', '', false, draft['req-district'] || ''); }
             if (formId === 'donor-reg-form') { updateDistrictOptions('reg-division', 'reg-district', 'reg-area', false, draft['reg-district'] || '', draft['reg-area'] || ''); }
-            const note = document.createElement('p');
-            note.className = 'text-[11px] text-emerald-700 font-semibold'; note.textContent = 'আগের লেখা ফিরিয়ে আনা হয়েছে।';
-            form.prepend(note); setTimeout(() => note.remove(), 6000);
+            // Draft restored silently — no visible note (owner request 2026-12-30).
           }
         } catch (_) {}
         let timer = null;
