@@ -1,0 +1,15 @@
+android-apk/
+scripts/
+src/
+functions/
+cron/
+migrations/
+.github/
+schema.sql
+wrangler.toml
+package.json
+package-lock.json
+README.md
+SECURITY.md
+BRYBDPF_*.md
+.gitignore

@@ -1,5 +1,5 @@
--- BRYBDPF Database Schema (Cloudflare D1)
--- Smart Blood Donation & Millisecond Donor Platform
+-- BRYBDPF Database Schema (Cloudflare D1) — generated snapshot.
+-- Source of truth: migrations/ (additive only). Do not edit by hand.
 
 CREATE TABLE IF NOT EXISTS donors (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS donors (
   created_at TEXT DEFAULT (datetime('now')),
   updated_at TEXT DEFAULT (datetime('now')),
   next_available_date TEXT,
-  deleted_at TEXT
+  deleted_at TEXT,
+  blood_group_norm TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_donors_bg ON donors(blood_group);
@@ -51,7 +52,9 @@ CREATE TABLE IF NOT EXISTS blood_requests (
   created_at TEXT DEFAULT (datetime('now')),
   requester_name TEXT,
   requester_blood_group TEXT,
-  requester_current_address TEXT
+  requester_current_address TEXT,
+  blood_group_norm TEXT,
+  status_norm TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_req_phone ON blood_requests(contact_phone, created_at);
@@ -191,3 +194,10 @@ CREATE TABLE IF NOT EXISTS donation_events (
   created_at TEXT DEFAULT (datetime('now')),
   UNIQUE(donor_id, donation_date)
 );
+
+-- Phase 3 indexes
+CREATE INDEX IF NOT EXISTS idx_donors_match ON donors(blood_group_norm, is_active, is_available, district);
+CREATE INDEX IF NOT EXISTS idx_req_status_created ON blood_requests(status_norm, created_at);
+CREATE INDEX IF NOT EXISTS idx_req_created ON blood_requests(created_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires ON admin_sessions(expires_at);

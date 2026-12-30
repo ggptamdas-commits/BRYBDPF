@@ -5,8 +5,10 @@
   "main": "src/index.js",
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "dev": "wrangler pages dev .",
+    "deploy": "wrangler pages deploy . --project-name brybdpf",
+    "db:migrate:preview": "wrangler d1 migrations apply brybdpf-preview-db --env preview --remote",
+    "db:migrate:prod": "wrangler d1 migrations apply brybdpf-db --remote",
     "sync:html": "node scripts/sync-html.mjs",
     "check:source": "node scripts/sync-html.mjs --check",
     "test:smoke": "node scripts/production-smoke.mjs"
@@ -18,5 +20,8 @@
     "telegram-bot"
   ],
   "author": "ggptamdas",
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "wrangler": "4.177.0"
+  }
 }

@@ -103,6 +103,10 @@ async function sha256Hex(message) {
 }
 
 const VALID_BLOOD_GROUPS = new Set(["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]);
+const normalizeBloodGroup = (v) => String(v || '').replace(/\s+/g, '').toUpperCase();
+const normalizeStatus = (v) => String(v || '').trim().toLowerCase();
+// Read queries use COALESCE(<norm>, <legacy expression>) so rows written
+// before Phase 3 (norm column NULL) still match during transition.
 const VALID_SUPPORTED_DISTRICTS = new Set(["রংপুর", "নীলফামারী", "দিনাজপুর", "কুড়িগ্রাম", "লালমনিরহাট", "গাইবান্ধা", "ঠাকুরগাঁও", "পঞ্চগড়", "গাজীপুর", "ঢাকা"]);
 const VALID_REQUEST_DISTRICTS = VALID_SUPPORTED_DISTRICTS;
 const VALID_DHAKA_THANAS = new Set(["সাভার", "আশুলিয়া"]);
@@ -336,10 +340,10 @@ export async function retryPendingTelegramDeliveries(env) {
         SELECT name, blood_group, district, thana, area, current_address, phone,
           (CASE WHEN district = ? AND thana = ? AND ? != '' THEN 1 WHEN district = ? THEN 2 ELSE 3 END) AS proximity_tier
         FROM donors
-        WHERE REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '')
+        WHERE COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ?
           AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)
         ORDER BY proximity_tier ASC, id DESC LIMIT 15
-      `).bind(requestData.district, requestData.thana || '', requestData.thana || '', requestData.district, requestData.blood_group).all();
+      `).bind(requestData.district, requestData.thana || '', requestData.thana || '', requestData.district, normalizeBloodGroup(requestData.blood_group)).all();
       await sendTelegramAlert(env, requestData, donors || []);
     }
   } catch (error) {
@@ -524,6 +528,9 @@ async function ensureOptionalFields(env) {
       await addColumn("ALTER TABLE blood_requests ADD COLUMN hemoglobin_unknown INTEGER NOT NULL DEFAULT 0");
       await addColumn("ALTER TABLE blood_requests ADD COLUMN requester_current_address TEXT");
       await addColumn("ALTER TABLE donors ADD COLUMN deleted_at TEXT");
+      await addColumn("ALTER TABLE donors ADD COLUMN blood_group_norm TEXT");
+      await addColumn("ALTER TABLE blood_requests ADD COLUMN blood_group_norm TEXT");
+      await addColumn("ALTER TABLE blood_requests ADD COLUMN status_norm TEXT");
       await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_rate_limits_key_created ON rate_limits(key, created_at)").run();
       await env.DB.prepare("CREATE TABLE IF NOT EXISTS captcha_challenges (id TEXT PRIMARY KEY, answer_hash TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT, created_at TEXT DEFAULT (datetime('now')))").run();
       await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_captcha_expires ON captcha_challenges(expires_at)").run();
@@ -777,7 +784,7 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
         env.DB.prepare("SELECT count(*) as count FROM donors WHERE deleted_at IS NULL").first(),
         env.DB.prepare("SELECT count(*) as count FROM donors WHERE (is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1").first(),
         env.DB.prepare("SELECT count(*) as count FROM blood_requests").first(),
-        env.DB.prepare("SELECT count(*) as count FROM blood_requests WHERE LOWER(status) IN ('pending', 'matched')").first()
+        env.DB.prepare("SELECT count(*) as count FROM blood_requests WHERE COALESCE(status_norm, LOWER(TRIM(status))) IN ('pending', 'matched')").first()
       ]);
 
       const total = donorsRes?.count || 0;
@@ -802,11 +809,11 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
 
     const renderOperations = async (targetChatId, targetMsgId, isCb) => {
       const [pending, urgent, today, fulfilled, claims, groups] = await Promise.all([
-        env.DB.prepare("SELECT COUNT(*) AS c FROM blood_requests WHERE LOWER(status) IN ('pending', 'matched')").first(),
-        env.DB.prepare("SELECT COUNT(*) AS c FROM blood_requests WHERE LOWER(status) IN ('pending', 'matched') AND LOWER(COALESCE(urgency, 'urgent')) = 'urgent'").first(),
-        env.DB.prepare("SELECT COUNT(*) AS c FROM blood_requests WHERE date(created_at) = date('now')").first(),
-        env.DB.prepare("SELECT COUNT(*) AS c FROM blood_requests WHERE LOWER(status) = 'fulfilled' AND date(created_at) = date('now')").first(),
-        env.DB.prepare("SELECT COUNT(*) AS c FROM telegram_request_claims c JOIN blood_requests r ON r.id = c.request_id WHERE LOWER(r.status) IN ('pending', 'matched')").first(),
+        env.DB.prepare("SELECT COUNT(*) AS c FROM blood_requests WHERE COALESCE(status_norm, LOWER(TRIM(status))) IN ('pending', 'matched')").first(),
+        env.DB.prepare("SELECT COUNT(*) AS c FROM blood_requests WHERE COALESCE(status_norm, LOWER(TRIM(status))) IN ('pending', 'matched') AND LOWER(COALESCE(urgency, 'urgent')) = 'urgent'").first(),
+        env.DB.prepare("SELECT COUNT(*) AS c FROM blood_requests WHERE created_at >= date('now') AND created_at < date('now', '+1 day')").first(),
+        env.DB.prepare("SELECT COUNT(*) AS c FROM blood_requests WHERE COALESCE(status_norm, LOWER(TRIM(status))) = 'fulfilled' AND created_at >= date('now') AND created_at < date('now', '+1 day')").first(),
+        env.DB.prepare("SELECT COUNT(*) AS c FROM telegram_request_claims c JOIN blood_requests r ON r.id = c.request_id WHERE COALESCE(r.status_norm, LOWER(TRIM(r.status))) IN ('pending', 'matched')").first(),
         env.DB.prepare("SELECT blood_group, COUNT(*) AS c FROM donors WHERE is_active = 1 AND (is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) GROUP BY blood_group ORDER BY c DESC").all()
       ]);
       const groupLine = (groups.results || []).slice(0, 8).map(g => `${escapeHtml(g.blood_group)}: <b>${g.c}</b>`).join('  •  ') || 'এখনও কোনো ডাটা নেই';
@@ -887,7 +894,7 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
 
     const renderPending = async (targetChatId, targetMsgId, isCb, adminUid = targetChatId) => {
       const { results } = await env.DB.prepare(
-        "SELECT id, patient_name, blood_group, units, hospital_name, district, thana, location, note, needed_by, urgency, status, hemoglobin, hemoglobin_unknown, created_at FROM blood_requests WHERE LOWER(status) IN ('pending', 'matched') ORDER BY CASE WHEN LOWER(COALESCE(urgency, 'urgent')) = 'urgent' THEN 0 ELSE 1 END, id DESC LIMIT 8"
+        "SELECT id, patient_name, blood_group, units, hospital_name, district, thana, location, note, needed_by, urgency, status, hemoglobin, hemoglobin_unknown, created_at FROM blood_requests WHERE COALESCE(status_norm, LOWER(TRIM(status))) IN ('pending', 'matched') ORDER BY CASE WHEN LOWER(COALESCE(urgency, 'urgent')) = 'urgent' THEN 0 ELSE 1 END, id DESC LIMIT 8"
       ).all();
       const rows = results || [];
       const claims = rows.length ? await env.DB.prepare(`SELECT request_id, admin_uid FROM telegram_request_claims WHERE request_id IN (${rows.map(() => '?').join(',')})`).bind(...rows.map(r => r.id)).all() : { results: [] };
@@ -931,10 +938,10 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
       const safePage = Math.max(1, Number(page) || 1);
       const limit = 8;
       const offset = (safePage - 1) * limit;
-      const where = "REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '') AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)";
+      const where = "COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ? AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)";
       const [countRow, donorRows] = await Promise.all([
-        env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${where}`).bind(req.blood_group).first(),
-        env.DB.prepare(`SELECT name, blood_group, phone, area, thana, district, current_address, total_donations FROM donors WHERE ${where} ORDER BY CASE WHEN district = ? THEN 0 ELSE 1 END, id DESC LIMIT ? OFFSET ?`).bind(req.blood_group, req.district, limit, offset).all()
+        env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${where}`).bind(normalizeBloodGroup(req.blood_group)).first(),
+        env.DB.prepare(`SELECT name, blood_group, phone, area, thana, district, current_address, total_donations FROM donors WHERE ${where} ORDER BY CASE WHEN district = ? THEN 0 ELSE 1 END, id DESC LIMIT ? OFFSET ?`).bind(normalizeBloodGroup(req.blood_group), req.district, limit, offset).all()
       ]);
       const total = countRow?.c || 0;
       const totalPages = Math.max(1, Math.ceil(total / limit));
@@ -1025,7 +1032,7 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
         const allowed = new Set(["Matched", "Fulfilled", "Closed"]);
         if (allowed.has(action)) {
           const previous = await env.DB.prepare("SELECT status FROM blood_requests WHERE id = ?").bind(requestId).first();
-          await env.DB.prepare("UPDATE blood_requests SET status = ? WHERE id = ?").bind(action, requestId).run();
+          await env.DB.prepare("UPDATE blood_requests SET status = ?, status_norm = ? WHERE id = ?").bind(action, normalizeStatus(action), requestId).run();
           await recordTelegramAudit(env, fromId, `STATUS_${action.toUpperCase()}`, 'blood_request', requestId, `${previous?.status || 'unknown'} -> ${action}`);
           if (publicOrigin) invalidatePublicStatsCache(publicOrigin, ctx);
           await tgSendOrEdit(token, chatId, messageId, `✅ রিকোয়েস্ট <b>#${requestId}</b> এখন <b>${action}</b>।`, [[{ text: "🧾 Details", callback_data: `cb:req:${requestId}:details` }], [{ text: "📋 Pending তালিকা", callback_data: "cb:pending" }, { text: "🔙 মূল মেনু", callback_data: "cb:menu" }]], true);
@@ -1107,10 +1114,10 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
         const page = marker >= 0 ? Math.max(1, Number(groupData.slice(marker + 3)) || 1) : 1;
         const limit = 10;
         const offset = (page - 1) * limit;
-        const where = "REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '') AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)";
+        const where = "COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ? AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)";
         const [countRow, donorRows] = await Promise.all([
-          env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${where}`).bind(bg).first(),
-        env.DB.prepare(`SELECT id, name, phone, district, area, thana, current_address, last_donation_date, total_donations FROM donors WHERE ${where} ORDER BY id DESC LIMIT ? OFFSET ?`).bind(bg, limit, offset).all()
+          env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${where}`).bind(normalizeBloodGroup(bg)).first(),
+        env.DB.prepare(`SELECT id, name, phone, district, area, thana, current_address, last_donation_date, total_donations FROM donors WHERE ${where} ORDER BY id DESC LIMIT ? OFFSET ?`).bind(normalizeBloodGroup(bg), limit, offset).all()
         ]);
         const total = countRow?.c || 0;
         const totalPages = Math.max(1, Math.ceil(total / limit));
@@ -1169,7 +1176,7 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
       if (stateRow?.state === 'donor_search' && text && !text.startsWith('/')) {
         await env.DB.prepare("DELETE FROM bot_admin_states WHERE admin_uid = ?").bind(String(fromId)).run();
         const term = text.trim().slice(0, 80);
-        const { results } = await env.DB.prepare("SELECT name, blood_group, phone, district, area, thana, current_address, is_available FROM donors WHERE deleted_at IS NULL AND (name LIKE ? OR phone LIKE ? OR district LIKE ? OR area LIKE ? OR current_address LIKE ? OR REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '')) ORDER BY id DESC LIMIT 10").bind(`%${term}%`, `%${term}%`, `%${term}%`, `%${term}%`, `%${term}%`, term).all();
+        const { results } = await env.DB.prepare("SELECT name, blood_group, phone, district, area, thana, current_address, is_available FROM donors WHERE deleted_at IS NULL AND (name LIKE ? OR phone LIKE ? OR district LIKE ? OR area LIKE ? OR current_address LIKE ? OR COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ?) ORDER BY id DESC LIMIT 10").bind(`%${term}%`, `%${term}%`, `%${term}%`, `%${term}%`, `%${term}%`, normalizeBloodGroup(term)).all();
         const rows = results || [];
         const textOut = rows.length ? `🔍 <b>${escapeHtml(term)}</b>-এর জন্য ${rows.length} জন ডোনার:\n────────────────────\n` + rows.map((d, i) => `${formatTelegramDonor(d, i + 1, false)}\n🩸 গ্রুপ: <code>${escapeHtml(d.blood_group)}</code>`).join("\n\n") : `⚠️ <b>${escapeHtml(term)}</b>-এর জন্য কোনো ডোনার পাওয়া যায়নি।`;
         await tgSendMessage(token, chatId, textOut, [[{ text: "🔍 আবার সার্চ", callback_data: "cb:donor_search" }], [{ text: "🔙 মূল মেনু", callback_data: "cb:menu" }]]);
@@ -1390,8 +1397,8 @@ export async function onRequest(context) {
           env.DB.prepare("SELECT count(*) as count FROM donors WHERE (is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1").first(),
           env.DB.prepare("SELECT count(*) as count FROM blood_requests").first(),
           env.DB.prepare("SELECT count(DISTINCT district) as count FROM donors WHERE TRIM(district) != ''").first(),
-          env.DB.prepare("SELECT count(*) as count FROM blood_requests WHERE LOWER(status) IN ('pending', 'matched')").first(),
-          env.DB.prepare("SELECT count(*) as count FROM blood_requests WHERE LOWER(status) = 'fulfilled'").first()
+          env.DB.prepare("SELECT count(*) as count FROM blood_requests WHERE COALESCE(status_norm, LOWER(TRIM(status))) IN ('pending', 'matched')").first(),
+          env.DB.prepare("SELECT count(*) as count FROM blood_requests WHERE COALESCE(status_norm, LOWER(TRIM(status))) = 'fulfilled'").first()
         ]);
         const total_donors = donorsRes ? donorsRes.count : 0;
         const available_donors = availRes ? availRes.count : 0;
@@ -1451,7 +1458,7 @@ export async function onRequest(context) {
 
           const normalizedAge = parseInt(age, 10);
           const normalizedGender = ['Male', 'Female', 'Other'].includes(gender) ? gender : 'Male';
-          const normalizedBloodGroup = String(blood_group || '').trim().toUpperCase();
+          const normalizedBloodGroup = normalizeBloodGroup(blood_group);
           if (!Number.isInteger(normalizedAge) || normalizedAge < 18 || normalizedAge > 65) {
             return json({ error: "বয়স ১৮ থেকে ৬৫ বছরের মধ্যে দিন।" }, 400);
           }
@@ -1470,14 +1477,15 @@ export async function onRequest(context) {
 
           const stmt = env.DB.prepare(`
             INSERT INTO donors (
-              name, blood_group, phone, district, thana, area, current_address, age, gender,
+              name, blood_group, blood_group_norm, phone, district, thana, area, current_address, age, gender,
               last_donation_date, total_donations, is_available, is_active,
               agreed_future_donation, agreed_data_save
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)
           `);
 
           await stmt.bind(
             name.trim().slice(0, 120),
+            normalizedBloodGroup,
             normalizedBloodGroup,
             cleanPhone,
             normalizedDistrict.slice(0, 120),
@@ -1525,7 +1533,7 @@ export async function onRequest(context) {
           const normalizedHospital = String(hospital_name || '').trim().slice(0, 180);
           const normalizedLocation = String(location || '').trim().slice(0, 240);
           const normalizedNote = String(note || '').trim().slice(0, 500);
-          const normalizedPatientBloodGroup = String(blood_group || '').trim().toUpperCase();
+          const normalizedPatientBloodGroup = normalizeBloodGroup(blood_group);
           const parsedUnits = Number(units);
           if (!normalizedPatientName || !blood_group || !district || !normalizedNeededBy || !normalizedHospital || !normalizedLocation || !contact_phone || !String(requester_name || '').trim() || !normalizedNote || (!normalizedHemoglobin && !isHemoglobinUnknown)) {
             return json({ error: "আবেদনের সকল প্রয়োজনীয় তথ্য পূরণ করুন।" }, 400);
@@ -1560,15 +1568,16 @@ export async function onRequest(context) {
 
           const insertReqStmt = env.DB.prepare(`
             INSERT INTO blood_requests (
-              patient_name, blood_group, units, district, thana, hospital_name,
+              patient_name, blood_group, blood_group_norm, units, district, thana, hospital_name,
               location, contact_phone, urgency, needed_by, note, requester_name,
-              status, requester_blood_group, requester_current_address, hemoglobin, hemoglobin_unknown,
+              status, status_norm, requester_blood_group, requester_current_address, hemoglobin, hemoglobin_unknown,
               agreed_future_donation, agreed_data_save
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, 0, 1)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', 'pending', ?, ?, ?, ?, 0, 1)
           `);
 
           const reqInsertRes = await insertReqStmt.bind(
             normalizedPatientName,
+            normalizedPatientBloodGroup,
             normalizedPatientBloodGroup,
             parsedUnits,
             (district || "রংপুর").trim(),
@@ -1599,9 +1608,9 @@ export async function onRequest(context) {
                 ELSE 3
               END) as proximity_tier
             FROM donors 
-            WHERE REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '') AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)
+            WHERE COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ? AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)
             ORDER BY proximity_tier ASC, id DESC LIMIT 15
-          `).bind(reqDist, reqThana, reqThana, reqDist, blood_group.trim().toUpperCase()).all();
+          `).bind(reqDist, reqThana, reqThana, reqDist, normalizeBloodGroup(blood_group)).all();
 
           ctx.waitUntil(sendTelegramAlert(env, {
             id: reqId,
@@ -1797,8 +1806,8 @@ export async function onRequest(context) {
             env.DB.prepare("SELECT count(*) as count FROM donors WHERE deleted_at IS NULL").first(),
             env.DB.prepare("SELECT count(*) as count FROM donors WHERE (is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1").first(),
             env.DB.prepare("SELECT count(*) as count FROM blood_requests").first(),
-            env.DB.prepare("SELECT count(*) as count FROM blood_requests WHERE LOWER(status) IN ('pending', 'matched')").first(),
-            env.DB.prepare("SELECT count(*) as count FROM blood_requests WHERE LOWER(status) = 'fulfilled'").first()
+            env.DB.prepare("SELECT count(*) as count FROM blood_requests WHERE COALESCE(status_norm, LOWER(TRIM(status))) IN ('pending', 'matched')").first(),
+            env.DB.prepare("SELECT count(*) as count FROM blood_requests WHERE COALESCE(status_norm, LOWER(TRIM(status))) = 'fulfilled'").first()
           ]);
           const { results: recentRequests } = await env.DB.prepare(
             "SELECT * FROM blood_requests ORDER BY id DESC LIMIT 10"
@@ -1846,7 +1855,7 @@ export async function onRequest(context) {
           let query = "SELECT * FROM donors WHERE deleted_at IS NULL";
           const params = [];
 
-          if (bg && bg !== "ALL") { query += " AND REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '')"; params.push(bg); }
+          if (bg && bg !== "ALL") { query += " AND COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ?"; params.push(normalizeBloodGroup(bg)); }
           if (dist && dist !== "ALL") { query += " AND district = ?"; params.push(dist); }
           if (q) { query += " AND (name LIKE ? OR phone LIKE ? OR area LIKE ?)"; params.push(`%${q}%`, `%${q}%`, `%${q}%`); }
 
@@ -1944,14 +1953,14 @@ export async function onRequest(context) {
           const page = Math.max(1, parseInt(url.searchParams.get("page") || "1", 10) || 1);
           const limit = Math.min(50, Math.max(1, parseInt(url.searchParams.get("limit") || "15", 10) || 15));
           const offset = (page - 1) * limit;
-          const where = "REPLACE(UPPER(TRIM(blood_group)), ' ', '') = REPLACE(UPPER(TRIM(?)), ' ', '') AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)";
-          const count = (await env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${where}`).bind(reqItem.blood_group.trim().toUpperCase()).first())?.c || 0;
+          const where = "COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ? AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)";
+          const count = (await env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${where}`).bind(normalizeBloodGroup(reqItem.blood_group)).first())?.c || 0;
           const { results: donors } = await env.DB.prepare(`
             SELECT id, name, blood_group, district, thana, area, current_address, phone, age, last_donation_date, total_donations,
               (CASE WHEN district = ? AND thana = ? AND ? != '' THEN 1 WHEN district = ? THEN 2 ELSE 3 END) as proximity_tier
             FROM donors WHERE ${where}
             ORDER BY proximity_tier ASC, id DESC LIMIT ? OFFSET ?
-          `).bind(reqDist, reqThana, reqThana, reqDist, reqItem.blood_group.trim().toUpperCase(), limit, offset).all();
+          `).bind(reqDist, reqThana, reqThana, reqDist, normalizeBloodGroup(reqItem.blood_group), limit, offset).all();
 
           return json({ request: reqItem, donors: donors || [], total: count, page, totalPages: Math.max(1, Math.ceil(count / limit)) });
         }
@@ -1966,8 +1975,8 @@ export async function onRequest(context) {
           const requestExists = await env.DB.prepare("SELECT id FROM blood_requests WHERE id = ?").bind(reqId).first();
           if (!requestExists) return json({ error: "রিকোয়েস্ট পাওয়া যায়নি" }, 404);
           await env.DB.prepare(
-            "UPDATE blood_requests SET status = ? WHERE id = ?"
-          ).bind(status, reqId).run();
+            "UPDATE blood_requests SET status = ?, status_norm = ? WHERE id = ?"
+          ).bind(status, normalizeStatus(status), reqId).run();
           invalidatePublicStatsCache(url.origin, ctx);
 
           return json({ success: true, status });
