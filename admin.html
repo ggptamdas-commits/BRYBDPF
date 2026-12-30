@@ -368,6 +368,25 @@
           </div>
 
         </div>
+
+        <!-- Audit log (Phase 6) -->
+        <div class="bg-white p-6 rounded-2xl border border-gray-200 shadow-sm space-y-4 mt-6">
+          <div class="flex items-center justify-between gap-3">
+            <div class="flex items-center gap-3">
+              <div class="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center text-lg">
+                <i class="fa-solid fa-list-check"></i>
+              </div>
+              <div>
+                <h3 class="font-bold text-gray-800">অডিট লগ</h3>
+                <p class="text-xs text-gray-500">কে কখন কী বদলেছেন — সাম্প্রতিক ৫০টি</p>
+              </div>
+            </div>
+            <button type="button" onclick="loadAuditLog()" class="px-3 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-bold transition">রিফ্রেশ</button>
+          </div>
+          <div id="auditLogList" class="divide-y divide-gray-100 text-sm">
+            <p class="text-gray-400 text-xs py-4">লোড হচ্ছে…</p>
+          </div>
+        </div>
       </div>
 
     </main>
@@ -676,7 +695,7 @@
 
       if (tab === 'donors') loadDonors();
       if (tab === 'requests') loadRequests(currentReqPage);
-      if (tab === 'settings') loadSettings();
+      if (tab === 'settings') { loadSettings(); loadAuditLog(); }
     }
 
     // Load Requests
@@ -1149,6 +1168,39 @@
         showToast(res.ok ? 'Alert আবার পাঠানোর জন্য queue হয়েছে' : (data.error || 'Requeue ব্যর্থ হয়েছে'), res.ok ? 'success' : 'error');
         loadTelegramDeadBanner();
       } catch (e) { showToast('আবার চেষ্টা করুন', 'error'); }
+    }
+
+    const AUDIT_ACTION_LABELS = {
+      login_success: 'লগইন সফল', login_failed: 'লগইন ব্যর্থ', logout: 'লগআউট',
+      admin_setup: 'অ্যাডমিন সেটআপ', password_change: 'পাসওয়ার্ড পরিবর্তন',
+      request_status: 'রিকোয়েস্ট স্ট্যাটাস বদল', donor_toggle: 'ডোনার চালু/বন্ধ',
+      donor_archive: 'ডোনার আর্কাইভ', settings_update: 'সেটিংস বদল',
+      delivery_requeue: 'Telegram ডেলিভারি আবার পাঠানো', telegram_test: 'Telegram টেস্ট'
+    };
+    async function loadAuditLog() {
+      const box = document.getElementById('auditLogList');
+      if (!box) return;
+      try {
+        const data = await fetchAdminJson('/api/admin/audit-log?limit=50', 'audit-log');
+        const entries = (data && data.entries) || [];
+        if (!entries.length) { box.innerHTML = '<p class="text-gray-400 text-xs py-4">এখনো কোনো লগ নেই।</p>'; return; }
+        box.innerHTML = entries.map(e => {
+          let detail = '';
+          try {
+            const d = JSON.parse(e.details || '{}');
+            if (d.from && d.to) detail = escapeHtml(d.from) + ' → ' + escapeHtml(d.to);
+            else if (Array.isArray(d.keys)) detail = escapeHtml(d.keys.join(', '));
+            else if (d.reason) detail = escapeHtml(d.reason);
+          } catch (_) {}
+          const when = escapeHtml(String(e.created_at || '').replace('T', ' ').slice(0, 16));
+          const who = escapeHtml(e.admin_email || 'অজানা');
+          const what = escapeHtml(AUDIT_ACTION_LABELS[e.action] || e.action || '');
+          const ref = e.entity_id ? ' #' + escapeHtml(String(e.entity_id)) : '';
+          return '<div class="py-2.5 flex flex-col gap-0.5"><div class="flex items-center justify-between gap-2"><span class="font-bold text-gray-800 text-xs">' + what + ref + '</span><span class="text-[11px] text-gray-400">' + when + ' UTC</span></div><div class="text-[11px] text-gray-500">' + who + (detail ? ' · ' + detail : '') + '</div></div>';
+        }).join('');
+      } catch (err) {
+        box.innerHTML = '<p class="text-gray-400 text-xs py-4">লগ লোড করা যায়নি।</p>';
+      }
     }
 
     async function loadSettings() {

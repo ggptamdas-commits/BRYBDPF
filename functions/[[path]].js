@@ -64,7 +64,7 @@ function getClientIP(request) {
          "127.0.0.1";
 }
 
-async function hashPassword(password, salt) {
+async function hashPassword(password, salt, iterations = 100000) {
   const enc = new TextEncoder();
   const keyMaterial = await crypto.subtle.importKey(
     "raw",
@@ -77,7 +77,7 @@ async function hashPassword(password, salt) {
     {
       name: "PBKDF2",
       salt: enc.encode(salt),
-      iterations: 100000,
+      iterations,
       hash: "SHA-256"
     },
     keyMaterial,
@@ -100,6 +100,95 @@ async function sha256Hex(message) {
   return Array.from(new Uint8Array(hash))
     .map(b => b.toString(16).padStart(2, "0"))
     .join("");
+}
+
+// Phase 6 hardening (no admin role split, per owner decision 2026-12-30):
+// versioned PBKDF2 password hashes, hashed session tokens, web audit log,
+// normalized search columns. All additive; legacy rows keep working and are
+// upgraded in place on next successful use.
+const PBKDF2_ITERATIONS = 100000; // same cost as the pre-Phase-6 PBKDF2 path
+
+function timingSafeEqualStr(a, b) {
+  const x = String(a || ""), y = String(b || "");
+  if (x.length !== y.length) return false;
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x.charCodeAt(i) ^ y.charCodeAt(i);
+  return diff === 0;
+}
+
+async function hashPasswordVersioned(password) {
+  const salt = crypto.randomUUID().replace(/-/g, "");
+  const hash = await hashPassword(password, salt, PBKDF2_ITERATIONS);
+  return { salt, stored: `pbkdf2-sha256$v1$${PBKDF2_ITERATIONS}$${salt}$${hash}` };
+}
+
+// Accepts versioned hashes plus both legacy formats (bare PBKDF2 hex and
+// older SHA-256 hex). needsRehash tells the caller to upgrade on login.
+async function verifyAdminPassword(password, user) {
+  const stored = String(user?.password_hash || "");
+  try {
+    if (stored.startsWith("pbkdf2-sha256$")) {
+      const parts = stored.split("$");
+      const iterations = Math.min(200000, Math.max(1, parseInt(parts[2], 10) || PBKDF2_ITERATIONS));
+      const computed = await hashPassword(password, parts[3] || user.salt || "", iterations);
+      const ok = timingSafeEqualStr(computed, parts[4] || "");
+      return { ok, needsRehash: ok && iterations < PBKDF2_ITERATIONS };
+    }
+    if (user?.salt) {
+      const pbkdf2Hash = await hashPassword(password, user.salt, PBKDF2_ITERATIONS);
+      if (timingSafeEqualStr(pbkdf2Hash, stored)) return { ok: true, needsRehash: true };
+      const sha256Hash = await hashPasswordSHA256(password, user.salt);
+      if (timingSafeEqualStr(sha256Hash, stored)) return { ok: true, needsRehash: true };
+    }
+  } catch (_) {}
+  return { ok: false, needsRehash: false };
+}
+
+let adminAuditReady = null;
+async function ensureAdminAuditLog(env) {
+  if (!adminAuditReady) {
+    adminAuditReady = (async () => {
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS admin_audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER, admin_email TEXT, action TEXT NOT NULL, entity_type TEXT, entity_id INTEGER, details TEXT, ip TEXT, created_at TEXT DEFAULT (datetime('now')))").run();
+      await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_log(created_at)").run();
+    })().catch(error => { adminAuditReady = null; throw error; });
+  }
+  return adminAuditReady;
+}
+
+// Audit writes never block or break the action itself, and callers must pass
+// only non-secret details (setting key names, statuses, ids — never values).
+async function logAdminAction(env, entry) {
+  try {
+    await ensureAdminAuditLog(env);
+    await env.DB.prepare(
+      "INSERT INTO admin_audit_log (admin_id, admin_email, action, entity_type, entity_id, details, ip) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    ).bind(
+      entry.adminId ?? null,
+      entry.adminEmail ? String(entry.adminEmail).slice(0, 160) : null,
+      String(entry.action || "unknown").slice(0, 60),
+      entry.entityType ? String(entry.entityType).slice(0, 40) : null,
+      entry.entityId ?? null,
+      JSON.stringify(entry.details || {}).slice(0, 500),
+      entry.ip ? String(entry.ip).slice(0, 64) : null
+    ).run();
+  } catch (_) {}
+}
+
+function normalizeSearchText(parts) {
+  return normalizeDigits((parts || []).filter(Boolean).join(" "))
+    .toLowerCase().replace(/\s+/g, " ").trim().slice(0, 500);
+}
+function donorSearchNorm(d) {
+  return normalizeSearchText([d.name, d.district, d.thana, d.area, d.current_address, d.blood_group, d.phone, normalizePhone(d.phone)]);
+}
+function requestSearchNorm(r) {
+  return normalizeSearchText([r.patient_name, r.requester_name, r.hospital_name, r.location, r.district, r.thana, r.blood_group, r.contact_phone, normalizePhone(r.contact_phone)]);
+}
+// Bengali digits and +880 forms collapse to the same query as English digits.
+function searchQueryNorm(q) {
+  const text = normalizeDigits(String(q || "")).trim().toLowerCase().replace(/[%_]/g, "").slice(0, 80);
+  const digits = text.replace(/[^0-9]/g, "");
+  return { text, phone: digits ? normalizePhone(digits) : "" };
 }
 
 const VALID_BLOOD_GROUPS = new Set(["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]);
@@ -548,7 +637,8 @@ export async function runTelegramMaintenance(env) {
     "DELETE FROM rate_limits WHERE rowid IN (SELECT rowid FROM rate_limits WHERE created_at < datetime('now', '-2 hours') LIMIT 500)",
     "DELETE FROM telegram_update_receipts WHERE rowid IN (SELECT rowid FROM telegram_update_receipts WHERE status = 'done' AND COALESCE(processed_at, received_at) < datetime('now', '-7 days') LIMIT 500)",
     "DELETE FROM captcha_challenges WHERE rowid IN (SELECT rowid FROM captcha_challenges WHERE expires_at < datetime('now') LIMIT 500)",
-    "DELETE FROM bot_admin_states WHERE rowid IN (SELECT rowid FROM bot_admin_states WHERE updated_at < datetime('now', '-1 day') LIMIT 500)"
+    "DELETE FROM bot_admin_states WHERE rowid IN (SELECT rowid FROM bot_admin_states WHERE updated_at < datetime('now', '-1 day') LIMIT 500)",
+    "DELETE FROM admin_audit_log WHERE rowid IN (SELECT rowid FROM admin_audit_log WHERE created_at < datetime('now', '-180 days') LIMIT 500)"
   ];
   for (const sql of cleanups) {
     const res = await env.DB.prepare(sql).run().catch(() => null);
@@ -581,46 +671,45 @@ async function getAuthenticatedAdmin(request, env) {
     }
     if (!token) return null;
 
+    // Phase 6: sessions are stored as SHA-256 hashes. Legacy plaintext rows
+    // still authenticate once and are upgraded to the hash in place.
+    const tokenHash = await sha256Hex(token);
+    const revoke = async () => {
+      await env.DB.prepare("DELETE FROM sessions WHERE token IN (?, ?)").bind(tokenHash, token).run().catch(() => {});
+      await env.DB.prepare("DELETE FROM admin_sessions WHERE token IN (?, ?)").bind(tokenHash, token).run().catch(() => {});
+    };
+    const findSession = async (table, columns) => {
+      const row = await env.DB.prepare(
+        `SELECT ${columns}, token FROM ${table} WHERE token IN (?, ?)`
+      ).bind(tokenHash, token).first();
+      if (row && row.token === token && token !== tokenHash) {
+        await env.DB.prepare("UPDATE sessions SET token = ? WHERE token = ?").bind(tokenHash, token).run().catch(() => {});
+        await env.DB.prepare("UPDATE admin_sessions SET token = ? WHERE token = ?").bind(tokenHash, token).run().catch(() => {});
+      }
+      return row;
+    };
+
     try {
-      const s = await env.DB.prepare(
-        "SELECT admin_email, expires_at FROM sessions WHERE token = ?"
-      ).bind(token).first();
+      const s = await findSession("sessions", "admin_email, expires_at");
       if (s) {
-        if (!sessionNotExpired(s.expires_at)) {
-          await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run().catch(() => {});
-          return null;
-        }
+        if (!sessionNotExpired(s.expires_at)) { await revoke(); return null; }
         const admin = await env.DB.prepare(
           "SELECT id, email, role FROM admins WHERE LOWER(email) = LOWER(?)"
         ).bind(s.admin_email).first();
-        if (!admin) {
-          // Session belongs to a removed admin: revoke it, never synthesize access.
-          await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run().catch(() => {});
-          await env.DB.prepare("DELETE FROM admin_sessions WHERE token = ?").bind(token).run().catch(() => {});
-          return null;
-        }
+        if (!admin) { await revoke(); return null; }
         admin.admin_email = admin.email;
         return admin;
       }
     } catch(e) {}
 
     try {
-      const s2 = await env.DB.prepare(
-        "SELECT * FROM admin_sessions WHERE token = ?"
-      ).bind(token).first();
+      const s2 = await findSession("admin_sessions", "admin_id, expires_at");
       if (s2) {
-        if (!sessionNotExpired(s2.expires_at)) {
-          await env.DB.prepare("DELETE FROM admin_sessions WHERE token = ?").bind(token).run().catch(() => {});
-          return null;
-        }
+        if (!sessionNotExpired(s2.expires_at)) { await revoke(); return null; }
         const admin = await env.DB.prepare(
           "SELECT id, email, role FROM admins WHERE id = ?"
-        ).bind(s2.admin_id || s2.user_id).first();
-        if (!admin) {
-          await env.DB.prepare("DELETE FROM admin_sessions WHERE token = ?").bind(token).run().catch(() => {});
-          await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run().catch(() => {});
-          return null;
-        }
+        ).bind(s2.admin_id).first();
+        if (!admin) { await revoke(); return null; }
         admin.admin_email = admin.email;
         return admin;
       }
@@ -666,6 +755,20 @@ async function ensureOptionalFields(env) {
       await addColumn("ALTER TABLE donors ADD COLUMN blood_group_norm TEXT");
       await addColumn("ALTER TABLE blood_requests ADD COLUMN blood_group_norm TEXT");
       await addColumn("ALTER TABLE blood_requests ADD COLUMN status_norm TEXT");
+      await addColumn("ALTER TABLE donors ADD COLUMN search_norm TEXT");
+      await addColumn("ALTER TABLE donors ADD COLUMN phone_norm TEXT");
+      await addColumn("ALTER TABLE blood_requests ADD COLUMN search_norm TEXT");
+      await addColumn("ALTER TABLE blood_requests ADD COLUMN phone_norm TEXT");
+      await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_donors_phone_norm ON donors(phone_norm)").run();
+      await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_requests_phone_norm ON blood_requests(phone_norm)").run();
+      await ensureAdminAuditLog(env);
+      // One-time backfill of rows written before Phase 6 (NULL-guarded, so
+      // later cold starts match zero rows). SQL lower() folds ASCII only;
+      // Bengali text is already case-free and phones are stored normalized.
+      await env.DB.prepare("UPDATE donors SET phone_norm = CASE WHEN phone LIKE '8801%' AND length(phone) = 13 THEN substr(phone, 3) ELSE phone END WHERE phone_norm IS NULL").run();
+      await env.DB.prepare("UPDATE donors SET search_norm = lower(coalesce(name,'') || ' ' || coalesce(district,'') || ' ' || coalesce(thana,'') || ' ' || coalesce(area,'') || ' ' || coalesce(current_address,'') || ' ' || coalesce(blood_group,'') || ' ' || coalesce(phone,'')) WHERE search_norm IS NULL").run();
+      await env.DB.prepare("UPDATE blood_requests SET phone_norm = CASE WHEN contact_phone LIKE '8801%' AND length(contact_phone) = 13 THEN substr(contact_phone, 3) ELSE contact_phone END WHERE phone_norm IS NULL").run();
+      await env.DB.prepare("UPDATE blood_requests SET search_norm = lower(coalesce(patient_name,'') || ' ' || coalesce(requester_name,'') || ' ' || coalesce(hospital_name,'') || ' ' || coalesce(location,'') || ' ' || coalesce(district,'') || ' ' || coalesce(thana,'') || ' ' || coalesce(blood_group,'') || ' ' || coalesce(contact_phone,'')) WHERE search_norm IS NULL").run();
       await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_rate_limits_key_created ON rate_limits(key, created_at)").run();
       await env.DB.prepare("CREATE TABLE IF NOT EXISTS captcha_challenges (id TEXT PRIMARY KEY, answer_hash TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT, created_at TEXT DEFAULT (datetime('now')))").run();
       await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_captcha_expires ON captcha_challenges(expires_at)").run();
@@ -1315,7 +1418,13 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
       if (stateRow?.state === 'donor_search' && text && !text.startsWith('/')) {
         await env.DB.prepare("DELETE FROM bot_admin_states WHERE admin_uid = ?").bind(String(fromId)).run();
         const term = text.trim().slice(0, 80);
-        const { results } = await env.DB.prepare("SELECT name, blood_group, phone, district, area, thana, current_address, is_available FROM donors WHERE deleted_at IS NULL AND (name LIKE ? OR phone LIKE ? OR district LIKE ? OR area LIKE ? OR current_address LIKE ? OR COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ?) ORDER BY id DESC LIMIT 10").bind(`%${term}%`, `%${term}%`, `%${term}%`, `%${term}%`, `%${term}%`, normalizeBloodGroup(term)).all();
+        const sq = searchQueryNorm(term);
+        const phonePrefix = sq.phone.startsWith('01') && sq.phone.length >= 4;
+        const searchSql = phonePrefix
+          ? "(phone_norm >= ? AND phone_norm < ?)"
+          : "(COALESCE(search_norm, lower(name || ' ' || phone || ' ' || district)) LIKE ?)";
+        const searchBinds = phonePrefix ? [sq.phone, sq.phone + '~'] : [`%${sq.text}%`];
+        const { results } = await env.DB.prepare(`SELECT name, blood_group, phone, district, area, thana, current_address, is_available FROM donors WHERE deleted_at IS NULL AND (${searchSql} OR COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ?) ORDER BY id DESC LIMIT 10`).bind(...searchBinds, normalizeBloodGroup(term)).all();
         const rows = results || [];
         const textOut = rows.length ? `🔍 <b>${escapeHtml(term)}</b>-এর জন্য ${rows.length} জন ডোনার:\n────────────────────\n` + rows.map((d, i) => `${formatTelegramDonor(d, i + 1, false)}\n🩸 গ্রুপ: <code>${escapeHtml(d.blood_group)}</code>`).join("\n\n") : `⚠️ <b>${escapeHtml(term)}</b>-এর জন্য কোনো ডোনার পাওয়া যায়নি।`;
         await tgSendMessage(token, chatId, textOut, [[{ text: "🔍 আবার সার্চ", callback_data: "cb:donor_search" }], [{ text: "🔙 মূল মেনু", callback_data: "cb:menu" }]]);
@@ -1634,8 +1743,8 @@ export async function onRequest(context) {
             INSERT INTO donors (
               name, blood_group, blood_group_norm, phone, district, thana, area, current_address, age, gender,
               last_donation_date, total_donations, is_available, is_active,
-              agreed_future_donation, agreed_data_save
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)
+              agreed_future_donation, agreed_data_save, search_norm, phone_norm
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?)
           `);
 
           const donorInsertRes = await stmt.bind(
@@ -1652,7 +1761,9 @@ export async function onRequest(context) {
             parsedLastDonation.normalized,
             Math.max(0, Math.min(1000, parseInt(total_donations || "0", 10) || 0)),
             1, // registering as a donor means willing to donate in future (checkbox removed 2026-12-30); old payloads still accepted
-            agreed_data_save ? 1 : 0
+            agreed_data_save ? 1 : 0,
+            donorSearchNorm({ name: name.trim(), district: normalizedDistrict, thana: normalizedThana, area: area || "", current_address: String(current_address).trim(), blood_group: normalizedBloodGroup, phone: cleanPhone }),
+            cleanPhone
           ).run();
 
           invalidatePublicStatsCache(url.origin, ctx);
@@ -1742,8 +1853,8 @@ export async function onRequest(context) {
               patient_name, blood_group, blood_group_norm, units, district, thana, hospital_name,
               location, contact_phone, urgency, needed_by, note, requester_name,
               status, status_norm, requester_blood_group, requester_current_address, hemoglobin, hemoglobin_unknown,
-              agreed_future_donation, agreed_data_save
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', 'pending', ?, ?, ?, ?, ?, ?)
+              agreed_future_donation, agreed_data_save, search_norm, phone_norm
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
           `);
 
           const reqInsertRes = await insertReqStmt.bind(
@@ -1765,7 +1876,9 @@ export async function onRequest(context) {
             isHemoglobinUnknown ? null : normalizedHemoglobin,
             isHemoglobinUnknown ? 1 : 0,
             agreed_future_donation ? 1 : 0,
-            agreed_data_save ? 1 : 0
+            agreed_data_save ? 1 : 0,
+            requestSearchNorm({ patient_name: normalizedPatientName, requester_name: requesterName, hospital_name: normalizedHospital, location: normalizedLocation, district: (district || "রংপুর").trim(), thana: thana ? thana.trim() : "", blood_group: normalizedPatientBloodGroup, contact_phone: cleanPhone }),
+            cleanPhone
           ).run();
 
           const reqId = reqInsertRes.meta?.last_row_id || 1;
@@ -1834,17 +1947,17 @@ export async function onRequest(context) {
         if (!email || !password || password.length < 8) {
           return json({ error: "সঠিক ইমেইল ও কমপক্ষে ৮ অক্ষরের পাসওয়ার্ড দিন।" }, 400);
         }
-        const salt = crypto.randomUUID().replace(/-/g, "");
-        const hash = await hashPassword(password, salt);
-        await env.DB.prepare(
+        const { salt, stored } = await hashPasswordVersioned(password);
+        const setupRes = await env.DB.prepare(
           "INSERT INTO admins (email, password_hash, salt, role) VALUES (?, ?, ?, 'superadmin')"
-        ).bind(email.trim().toLowerCase(), hash, salt).run();
+        ).bind(email.trim().toLowerCase(), stored, salt).run();
 
         const token = crypto.randomUUID().replace(/-/g, "");
         const expiresAt = sqliteExpiry(7);
         await env.DB.prepare(
           "INSERT INTO sessions (token, admin_email, expires_at) VALUES (?, ?, ?)"
-        ).bind(token, email.trim().toLowerCase(), expiresAt).run();
+        ).bind(await sha256Hex(token), email.trim().toLowerCase(), expiresAt).run();
+        await logAdminAction(env, { adminId: setupRes.meta?.last_row_id || null, adminEmail: email.trim().toLowerCase(), action: "admin_setup", entityType: "admin", entityId: setupRes.meta?.last_row_id || null, ip });
         await env.DB.batch([
           env.DB.prepare("INSERT OR REPLACE INTO admin_settings (key, value) VALUES ('telegram_bot_token', ?)").bind(String(telegram_token || '').trim()),
           env.DB.prepare("INSERT OR REPLACE INTO admin_settings (key, value) VALUES ('telegram_admin_uids', ?)").bind(String(telegram_uids || '').trim()),
@@ -1878,46 +1991,49 @@ export async function onRequest(context) {
         ).bind(emailOrUser).first();
 
         if (!user) {
+          await logAdminAction(env, { adminEmail: emailOrUser.toLowerCase(), action: "login_failed", details: { reason: "unknown_account" }, ip });
           await recordRateLimit(env, `admin-login:ip:${getClientIP(request)}`).catch(() => {});
           await recordRateLimit(env, `admin-login:account:${emailOrUser.toLowerCase()}`).catch(() => {});
           return json({ error: "ইমেইল বা পাসওয়ার্ড সঠিক নয়।" }, 401);
         }
 
-        let isMatch = false;
+        const verify = await verifyAdminPassword(password, user);
+        const isMatch = verify.ok;
 
-        try {
-          if (user.salt) {
-            const pbkdf2Hash = await hashPasswordPBKDF2(password, user.salt);
-            if (pbkdf2Hash === user.password_hash) isMatch = true;
-          }
-        } catch (_) {}
+        if (!isMatch) {
+          await logAdminAction(env, { adminId: user.id, adminEmail: user.email, action: "login_failed", details: { reason: "wrong_password" }, ip });
+          await recordRateLimit(env, `admin-login:ip:${getClientIP(request)}`).catch(() => {});
+          await recordRateLimit(env, `admin-login:account:${emailOrUser.toLowerCase()}`).catch(() => {});
+          return json({ error: "ইমেইল বা পাসওয়ার্ড সঠিক নয়।" }, 401);
+        }
 
-        if (!isMatch && user.salt) {
+        // Legacy hash upgraded silently on successful login; the admin's
+        // password itself never changes.
+        let passwordRehashed = false;
+        if (verify.needsRehash) {
           try {
-            const sha256Hash = await hashPasswordSHA256(password, user.salt);
-            if (sha256Hash === user.password_hash) isMatch = true;
+            const upgraded = await hashPasswordVersioned(password);
+            await env.DB.prepare("UPDATE admins SET password_hash = ?, salt = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+              .bind(upgraded.stored, upgraded.salt, user.id).run();
+            passwordRehashed = true;
           } catch (_) {}
         }
 
-        if (!isMatch) {
-          await recordRateLimit(env, `admin-login:ip:${getClientIP(request)}`).catch(() => {});
-          await recordRateLimit(env, `admin-login:account:${emailOrUser.toLowerCase()}`).catch(() => {});
-          return json({ error: "ইমেইল বা পাসওয়ার্ড সঠিক নয়।" }, 401);
-        }
-
         const token = crypto.randomUUID().replace(/-/g, "");
+        const tokenHash = await sha256Hex(token);
         const expiresAt = sqliteExpiry(7);
 
         try {
           await env.DB.prepare(
             "INSERT OR REPLACE INTO admin_sessions (admin_id, token, expires_at) VALUES (?, ?, ?)"
-          ).bind(user.id, token, expiresAt).run();
+          ).bind(user.id, tokenHash, expiresAt).run();
         } catch (_) {}
         try {
           await env.DB.prepare(
             "INSERT OR REPLACE INTO sessions (token, admin_email, expires_at) VALUES (?, ?, ?)"
-          ).bind(token, user.email || emailOrUser, expiresAt).run();
+          ).bind(tokenHash, user.email || emailOrUser, expiresAt).run();
         } catch (_) {}
+        await logAdminAction(env, { adminId: user.id, adminEmail: user.email, action: "login_success", details: { password_rehashed: passwordRehashed }, ip });
 
         return json({
           success: true,
@@ -1934,8 +2050,11 @@ export async function onRequest(context) {
           token = cookie.match(/brybdpf_session=([a-f0-9\-]+)/i)?.[1] || "";
         }
         if (token) {
-          await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run();
-          await env.DB.prepare("DELETE FROM admin_sessions WHERE token = ?").bind(token).run();
+          const who = await getAuthenticatedAdmin(request, env).catch(() => null);
+          const tokenHash = await sha256Hex(token);
+          await env.DB.prepare("DELETE FROM sessions WHERE token IN (?, ?)").bind(tokenHash, token).run();
+          await env.DB.prepare("DELETE FROM admin_sessions WHERE token IN (?, ?)").bind(tokenHash, token).run();
+          if (who) await logAdminAction(env, { adminId: who.id, adminEmail: who.email, action: "logout", ip });
         }
         return json({ success: true }, 200, { 'Set-Cookie': 'brybdpf_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0' });
       }
@@ -1944,6 +2063,15 @@ export async function onRequest(context) {
         const admin = await getAuthenticatedAdmin(request, env);
         if (!admin) {
           return json({ error: "অননুমোদিত অ্যাক্সেস। অনুগ্রহ করে লগইন করুন।" }, 401);
+        }
+
+        if (path === "/api/admin/audit-log" && method === "GET") {
+          await ensureAdminAuditLog(env);
+          const limit = Math.min(100, Math.max(1, parseInt(url.searchParams.get("limit") || "50", 10) || 50));
+          const { results } = await env.DB.prepare(
+            "SELECT id, admin_email, action, entity_type, entity_id, details, created_at FROM admin_audit_log ORDER BY id DESC LIMIT ?"
+          ).bind(limit).all();
+          return json({ entries: results || [] });
         }
 
         if (path === "/api/admin/telegram-delivery" && method === "GET") {
@@ -1972,6 +2100,7 @@ export async function onRequest(context) {
             "UPDATE telegram_alert_deliveries SET status = 'pending', attempt_count = 0, alerted_at = NULL, alert_attempts = 0, next_attempt_at = datetime('now') WHERE request_id = ? AND admin_uid = ? AND status IN ('failed', 'dead')"
           ).bind(requestId, adminUid).run();
           if (!(res?.meta?.changes > 0)) return json({ error: "Requeue করার মতো failed/dead delivery পাওয়া যায়নি" }, 404);
+          await logAdminAction(env, { adminId: admin.id, adminEmail: admin.email, action: "delivery_requeue", entityType: "blood_request", entityId: requestId, ip });
           ctx.waitUntil(retryPendingTelegramDeliveries(env));
           return json({ success: true, requeued: true });
         }
@@ -2032,7 +2161,13 @@ export async function onRequest(context) {
 
           if (bg && bg !== "ALL") { query += " AND COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ?"; params.push(normalizeBloodGroup(bg)); }
           if (dist && dist !== "ALL") { query += " AND district = ?"; params.push(dist); }
-          if (q) { query += " AND (name LIKE ? OR phone LIKE ? OR area LIKE ?)"; params.push(`%${q}%`, `%${q}%`, `%${q}%`); }
+          if (q) {
+            const sq = searchQueryNorm(q);
+            // Phone-prefix search uses the phone_norm index (range scan);
+            // name/area substring search uses the single search_norm column.
+            if (sq.phone.startsWith('01') && sq.phone.length >= 4) { query += " AND phone_norm >= ? AND phone_norm < ?"; params.push(sq.phone, sq.phone + '~'); }
+            else { query += " AND COALESCE(search_norm, lower(name || ' ' || phone || ' ' || coalesce(area,''))) LIKE ?"; params.push(`%${sq.text}%`); }
+          }
 
           const countQuery = query.replace("SELECT *", "SELECT COUNT(*) as c");
           const totalCount = (await env.DB.prepare(countQuery).bind(...params).first())?.c || 0;
@@ -2061,6 +2196,7 @@ export async function onRequest(context) {
           await env.DB.prepare(
             "UPDATE donors SET is_available = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
           ).bind(newStatus, newStatus, donorId).run();
+          await logAdminAction(env, { adminId: admin.id, adminEmail: admin.email, action: "donor_toggle", entityType: "donor", entityId: Number(donorId), details: { is_active: newStatus }, ip });
           invalidatePublicStatsCache(url.origin, ctx);
           return json({ success: true, is_active: newStatus, is_available: newStatus });
         }
@@ -2074,6 +2210,7 @@ export async function onRequest(context) {
           await env.DB.prepare(
             "UPDATE donors SET is_active = 0, is_available = 0, deleted_at = COALESCE(deleted_at, datetime('now')), updated_at = CURRENT_TIMESTAMP WHERE id = ?"
           ).bind(donorId).run();
+          await logAdminAction(env, { adminId: admin.id, adminEmail: admin.email, action: "donor_archive", entityType: "donor", entityId: Number(donorId), ip });
           invalidatePublicStatsCache(url.origin, ctx);
           return json({ success: true, archived: true });
         }
@@ -2105,9 +2242,14 @@ export async function onRequest(context) {
             params.push(districtFilter);
           }
           if (search) {
-            const like = `%${search.replace(/[%_]/g, "")}%`;
-            query += " AND (patient_name LIKE ? OR requester_name LIKE ? OR contact_phone LIKE ? OR hospital_name LIKE ? OR location LIKE ? OR CAST(id AS TEXT) = ?)";
-            params.push(like, like, like, like, like, search.replace(/[^0-9]/g, "") || search);
+            const sq = searchQueryNorm(search);
+            if (sq.phone.startsWith('01') && sq.phone.length >= 4) {
+              query += " AND ((phone_norm >= ? AND phone_norm < ?) OR id = ?)";
+              params.push(sq.phone, sq.phone + '~', parseInt(sq.phone, 10) || -1);
+            } else {
+              query += " AND (COALESCE(search_norm, lower(patient_name || ' ' || contact_phone || ' ' || hospital_name)) LIKE ? OR CAST(id AS TEXT) = ?)";
+              params.push(`%${sq.text}%`, normalizeDigits(search).replace(/[^0-9]/g, "") || search);
+            }
           }
 
           const countQuery = query.replace("SELECT *", "SELECT COUNT(*) as c");
@@ -2159,11 +2301,12 @@ export async function onRequest(context) {
           const allowedStatuses = new Set(['Pending', 'Matched', 'Fulfilled', 'Closed']);
           if (!allowedStatuses.has(status)) return json({ error: 'অবৈধ স্ট্যাটাস' }, 400);
 
-          const requestExists = await env.DB.prepare("SELECT id FROM blood_requests WHERE id = ?").bind(reqId).first();
+          const requestExists = await env.DB.prepare("SELECT id, status FROM blood_requests WHERE id = ?").bind(reqId).first();
           if (!requestExists) return json({ error: "রিকোয়েস্ট পাওয়া যায়নি" }, 404);
           await env.DB.prepare(
             "UPDATE blood_requests SET status = ?, status_norm = ? WHERE id = ?"
           ).bind(status, normalizeStatus(status), reqId).run();
+          await logAdminAction(env, { adminId: admin.id, adminEmail: admin.email, action: "request_status", entityType: "blood_request", entityId: Number(reqId), details: { from: requestExists.status, to: status }, ip });
           invalidatePublicStatsCache(url.origin, ctx);
 
           return json({ success: true, status });
@@ -2241,6 +2384,9 @@ export async function onRequest(context) {
             }
           }
 
+          if (Object.keys(updates).length) {
+            await logAdminAction(env, { adminId: admin.id, adminEmail: admin.email, action: "settings_update", entityType: "settings", details: { keys: Object.keys(updates), webhook_configured: webhook.configured === true }, ip });
+          }
           return json({
             success: true,
             saved: Object.keys(updates),
@@ -2260,35 +2406,30 @@ export async function onRequest(context) {
           const user = await env.DB.prepare("SELECT * FROM admins WHERE id = ?").bind(admin.id).first();
           if (!user) return json({ error: "ব্যবহারকারী পাওয়া যায়নি" }, 404);
 
-          let isCurrentMatch = false;
-          try {
-            if (user.salt) {
-              const pbkdf2Hash = await hashPasswordPBKDF2(current_password, user.salt);
-              if (pbkdf2Hash === user.password_hash) isCurrentMatch = true;
-            }
-          } catch (_) {}
+          const isCurrentMatch = (await verifyAdminPassword(current_password, user)).ok;
 
           if (!isCurrentMatch) {
             return json({ error: "বর্তমান পাসওয়ার্ড সঠিক নয়।" }, 400);
           }
 
-          const newSalt = crypto.randomUUID().replace(/-/g, "");
-          const newPasswordHash = await hashPasswordPBKDF2(new_password, newSalt);
+          const upgraded = await hashPasswordVersioned(new_password);
 
           await env.DB.prepare(
             "UPDATE admins SET password_hash = ?, salt = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
-          ).bind(newPasswordHash, newSalt, admin.id).run();
+          ).bind(upgraded.stored, upgraded.salt, admin.id).run();
 
           const authHeader = request.headers.get("Authorization") || "";
           const currentToken = authHeader.startsWith("Bearer ")
             ? authHeader.substring(7).trim()
             : (request.headers.get("Cookie") || "").match(/brybdpf_session=([a-f0-9\-]+)/i)?.[1] || "";
           if (currentToken) {
-            await env.DB.prepare("DELETE FROM sessions WHERE token != ? AND (admin_email = ? OR admin_email = ?)")
-              .bind(currentToken, user.email, user.admin_email || user.email).run();
-            await env.DB.prepare("DELETE FROM admin_sessions WHERE token != ? AND admin_id = ?")
-              .bind(currentToken, admin.id).run();
+            const currentHash = await sha256Hex(currentToken);
+            await env.DB.prepare("DELETE FROM sessions WHERE token NOT IN (?, ?) AND (admin_email = ? OR admin_email = ?)")
+              .bind(currentHash, currentToken, user.email, user.admin_email || user.email).run();
+            await env.DB.prepare("DELETE FROM admin_sessions WHERE token NOT IN (?, ?) AND admin_id = ?")
+              .bind(currentHash, currentToken, admin.id).run();
           }
+          await logAdminAction(env, { adminId: admin.id, adminEmail: admin.email, action: "password_change", entityType: "admin", entityId: admin.id, ip });
 
           return json({ success: true, message: "পাসওয়ার্ড সফলভাবে পরিবর্তন করা হয়েছে!" });
         }
@@ -2340,6 +2481,7 @@ export async function onRequest(context) {
           } finally {
             await env.DB.prepare("DELETE FROM telegram_alert_deliveries WHERE request_id = ?").bind(testRequestId).run().catch(() => {});
           }
+          await logAdminAction(env, { adminId: admin.id, adminEmail: admin.email, action: "telegram_test", details: { recipients: testUids.length, text_sent: delivery?.textSent || 0 }, ip });
           return json({
             success: (delivery?.textSent || 0) > 0,
             recipients: testUids.length,
