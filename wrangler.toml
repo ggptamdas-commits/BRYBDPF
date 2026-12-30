@@ -1,13 +1,12 @@
 # Pages project config. Production bindings/build settings in the Cloudflare
-# dashboard remain the source of truth for deploys; this file is for local
-# `wrangler pages dev` and manual emergency deploys only.
+# dashboard remain the source of truth for deploys. DEPLOY STEP: set dashboard
+# build command to `npm install --no-audit --no-fund && npm run build` and
+# output directory `dist` (see PR notes) so only allowlisted assets publish.
 name = "brybdpf"
 pages_build_output_dir = "dist"
 compatibility_date = "2024-09-01"
 compatibility_flags = ["nodejs_compat"]
 
-[build]
-command = "npm run build"
 
 [[d1_databases]]
 binding = "DB"
