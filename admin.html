@@ -177,7 +177,14 @@
               </h2>
               <p class="text-xs text-gray-500 mt-0.5">রোগীর তথ্যের পাশে 'ম্যাচিং ডোনার' বাটনে ক্লিক করে তাৎক্ষণিক ডোনার খুঁজুন</p>
             </div>
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <input type="text" id="requestSearchInput" onkeyup="handleRequestSearch(event)" placeholder="নাম, ফোন, হাসপাতাল বা #নম্বর..." class="text-sm border border-gray-200 rounded-xl px-3 py-1.5 bg-gray-50 focus:outline-none focus:ring-2 focus:ring-red-500 w-48 sm:w-64">
+              <select id="requestDistrictFilter" onchange="loadRequests(1)" class="text-sm border border-gray-200 rounded-xl px-3 py-1.5 bg-gray-50 font-semibold focus:outline-none focus:ring-2 focus:ring-red-500">
+                <option value="ALL">সকল জেলা</option>
+                <option value="রংপুর">রংপুর</option><option value="দিনাজপুর">দিনাজপুর</option><option value="গাইবান্ধা">গাইবান্ধা</option>
+                <option value="কুড়িগ্রাম">কুড়িগ্রাম</option><option value="লালমনিরহাট">লালমনিরহাট</option><option value="নীলফামারী">নীলফামারী</option>
+                <option value="পঞ্চগড়">পঞ্চগড়</option><option value="ঠাকুরগাঁও">ঠাকুরগাঁও</option><option value="ঢাকা">ঢাকা</option><option value="গাজীপুর">গাজীপুর</option>
+              </select>
               <select id="requestStatusFilter" onchange="loadRequests(1)" class="text-sm border border-gray-200 rounded-xl px-3 py-1.5 bg-gray-50 font-semibold focus:outline-none focus:ring-2 focus:ring-red-500">
                 <option value="ALL">সকল স্ট্যাটাস</option>
                 <option value="Pending" selected>Pending (অপেক্ষমাণ)</option>
@@ -191,7 +198,8 @@
             </div>
           </div>
 
-          <div class="overflow-x-auto">
+          <div id="requestsCards" class="md:hidden divide-y divide-gray-100"></div>
+          <div class="overflow-x-auto hidden md:block">
             <table class="w-full text-left border-collapse">
               <thead>
                 <tr class="bg-gray-50/75 border-b border-gray-200 text-gray-500 text-xs uppercase font-bold tracking-wider">
@@ -247,7 +255,8 @@
             </div>
           </div>
 
-          <div class="overflow-x-auto">
+          <div id="donorsCards" class="md:hidden divide-y divide-gray-100"></div>
+          <div class="overflow-x-auto hidden md:block">
             <table class="w-full text-left border-collapse">
               <thead>
                 <tr class="bg-gray-50/75 border-b border-gray-200 text-gray-500 text-xs uppercase font-bold tracking-wider">
@@ -473,18 +482,25 @@
       }, true);
     });
 
-    function showToast(msg, type = 'success') {
+    function showToast(msg, type = 'success', actionLabel = '', actionFn = null, duration = 4000) {
       const toast = document.getElementById('toast');
       const icon = document.getElementById('toastIcon');
-      const text = document.getElementById('toastMsg');
-      
+      const text = document.getElementById('toastText');
       text.textContent = msg;
-      toast.className = 'fixed bottom-6 right-6 z-50 px-5 py-3 rounded-2xl shadow-xl text-white text-sm font-bold flex items-center gap-3 transition-all duration-300 ' + 
+      toast.className = 'fixed bottom-6 right-6 z-50 px-5 py-3 rounded-2xl shadow-xl text-white text-sm font-bold flex items-center gap-3 transition-all duration-300 ' +
         (type === 'success' ? 'bg-emerald-600' : 'bg-red-600');
       icon.innerHTML = type === 'success' ? '<i class="fa-solid fa-circle-check"></i>' : '<i class="fa-solid fa-triangle-exclamation"></i>';
-      
+      document.getElementById('toastAction')?.remove();
+      if (actionLabel && actionFn) {
+        const btn = document.createElement('button');
+        btn.id = 'toastAction'; btn.type = 'button'; btn.textContent = actionLabel;
+        btn.className = 'underline font-extrabold shrink-0';
+        btn.onclick = () => { toast.classList.add('hidden'); actionFn(); };
+        toast.appendChild(btn);
+      }
       toast.classList.remove('hidden');
-      setTimeout(() => toast.classList.add('hidden'), 4000);
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => toast.classList.add('hidden'), duration);
     }
 
     // Private admin cache: memory-only, short TTL, never shared across users.
@@ -505,6 +521,7 @@
       if (adminDataInflight.has(cacheKey)) return adminDataInflight.get(cacheKey);
       const promise = fetch(url, { headers: { Accept: 'application/json' } })
         .then(async res => {
+          if (res.status === 401) { document.getElementById('dashboardSection')?.classList.add('hidden'); document.getElementById('loginSection')?.classList.remove('hidden'); showToast('সেশন শেষ, আবার লগইন করুন', 'error'); }
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           return res.json();
         })
@@ -516,6 +533,19 @@
       adminDataInflight.set(cacheKey, promise);
       return promise;
     }
+
+    // 401 wrapper: expired session anywhere in admin API returns to login.
+    const __origFetch = window.fetch.bind(window);
+    window.fetch = async (...args) => {
+      const res = await __origFetch(...args);
+      const url = String(args[0]?.url || args[0] || '');
+      if (res.status === 401 && url.includes('/api/admin/') && !url.includes('/api/admin/login') && !url.includes('/api/admin/setup') && !url.includes('/api/admin/check-setup') && !url.includes('/api/admin/data')) {
+        document.getElementById('dashboardSection')?.classList.add('hidden');
+        document.getElementById('loginSection')?.classList.remove('hidden');
+        showToast('সেশন শেষ, আবার লগইন করুন', 'error');
+      }
+      return res;
+    };
 
     // Check Setup and Session on Page Load
     async function initPortal() {
@@ -653,16 +683,32 @@
     async function loadRequests(page = 1) {
       currentReqPage = page;
       const status = document.getElementById('requestStatusFilter').value;
+      const search = document.getElementById('requestSearchInput')?.value || '';
+      const district = document.getElementById('requestDistrictFilter')?.value || 'ALL';
       const tbody = document.getElementById('requestsTableBody');
       tbody.innerHTML = '<tr><td colspan="6" class="text-center py-8 text-gray-400"><i class="fa-solid fa-spinner fa-spin text-xl text-red-500"></i></td></tr>';
 
       try {
-        const requestsUrl = `/api/admin/requests?page=${page}&limit=10&status=${encodeURIComponent(status)}`;
-        const data = await fetchAdminJson(requestsUrl, `requests:${page}:${status}`);
+        const requestsUrl = `/api/admin/requests?page=${page}&limit=10&status=${encodeURIComponent(status)}&search=${encodeURIComponent(search)}&district=${encodeURIComponent(district)}`;
+        const data = await fetchAdminJson(requestsUrl, `requests:${page}:${status}:${search}:${district}`);
         
         if (!data.requests || data.requests.length === 0) {
+          document.getElementById('requestsCards').innerHTML = '<p class="text-center py-8 text-gray-400 text-sm">কোনো রিকোয়েস্ট পাওয়া যায়নি।</p>';
           tbody.innerHTML = '<tr><td colspan="6" class="text-center py-8 text-gray-400">বিগত ১০ দিনে কোনো রিকোয়েস্ট পাওয়া যায়নি।</td></tr>';
-          document.getElementById('reqPaginationInfo').textContent = 'পৃষ্ঠা ০ এর ০';
+          document.getElementById('requestsCards').innerHTML = data.requests.map(r => `
+          <div class="p-4 space-y-1.5 text-sm">
+            <div class="flex items-center justify-between gap-2"><b class="text-gray-900">#${r.id} ${escapeHtml(r.patient_name)}</b><span class="bg-red-100 text-red-700 px-2 py-0.5 rounded font-black text-xs">${escapeHtml(r.blood_group)} · ${parseInt(r.units,10)||1} ব্যাগ</span></div>
+            <div class="text-xs text-gray-600">${escapeHtml(r.hospital_name)} · ${escapeHtml(r.district)}, ${escapeHtml(r.location)}</div>
+            <div class="text-xs text-gray-600">${escapeHtml(r.requester_name || 'স্বজন')} · <a class="text-blue-600 font-semibold" href="tel:${escapeHtml(r.contact_phone)}">${escapeHtml(r.contact_phone)}</a></div>
+            <div class="text-xs text-gray-500">প্রয়োজন: ${escapeHtml(r.needed_by)}</div>
+            <div class="flex items-center gap-2 pt-1">
+              <select data-prev="${r.status}" onchange="updateRequestStatus(${r.id}, this.value, this)" class="text-xs font-bold px-2 py-2 rounded-lg border focus:outline-none cursor-pointer flex-1">
+                ${['Pending','Matched','Fulfilled','Closed'].map(st => `<option value="${st}" ${r.status===st?'selected':''}>${st}</option>`).join('')}
+              </select>
+              <button onclick="matchDonors(${r.id})" class="px-3 py-2 bg-red-50 text-red-600 font-bold rounded-xl text-xs border border-red-200">ম্যাচিং ডোনার</button>
+            </div>
+          </div>`).join('');
+        document.getElementById('reqPaginationInfo').textContent = 'পৃষ্ঠা ০ এর ০';
           document.getElementById('reqPrevBtn').disabled = true;
           document.getElementById('reqNextBtn').disabled = true;
           return;
@@ -713,7 +759,7 @@
                 <div class="text-[10px] text-gray-400">${dateStr}</div>
               </td>
               <td class="py-3 px-4">
-                <select onchange="updateRequestStatus(${r.id}, this.value)" class="text-xs font-bold px-2 py-1 rounded-lg ${badgeClass} focus:outline-none cursor-pointer">
+                <select data-prev="${r.status}" onchange="updateRequestStatus(${r.id}, this.value, this)" class="text-xs font-bold px-2 py-1 rounded-lg ${badgeClass} focus:outline-none cursor-pointer">
                   <option value="Pending" ${r.status === 'Pending' ? 'selected' : ''}>Pending</option>
                   <option value="Matched" ${r.status === 'Matched' ? 'selected' : ''}>Matched</option>
                   <option value="Fulfilled" ${r.status === 'Fulfilled' ? 'selected' : ''}>Fulfilled</option>
@@ -743,7 +789,12 @@
       loadRequests(currentReqPage + delta);
     }
 
-    async function updateRequestStatus(id, newStatus) {
+    async function updateRequestStatus(id, newStatus, el = null, isUndo = false) {
+      const prev = el?.dataset?.prev || '';
+      if (!isUndo && (newStatus === 'Closed' || newStatus === 'Fulfilled') && !confirm(`রিকোয়েস্ট #${id} ${newStatus} করতে চান?`)) {
+        if (el && prev) el.value = prev;
+        return;
+      }
       try {
         const res = await fetch(`/api/admin/requests/${id}/status`, {
           method: 'POST',
@@ -751,15 +802,27 @@
           body: JSON.stringify({ status: newStatus })
         });
         if (res.ok) {
-          showToast(`রিকোয়েস্ট #${id} স্ট্যাটাস আপডেট হয়েছে: ${newStatus}`, 'success');
           clearAdminDataCache();
+          if (!isUndo && prev && prev !== newStatus) {
+            showToast(`রিকোয়েস্ট #${id}: ${prev} → ${newStatus}`, 'success', 'ফিরিয়ে নিন', () => updateRequestStatus(id, prev, null, true), 8000);
+          } else {
+            showToast(`রিকোয়েস্ট #${id} স্ট্যাটাস আপডেট হয়েছে: ${newStatus}`, 'success');
+          }
           loadRequests(currentReqPage);
         } else {
+          if (el && prev) el.value = prev;
           showToast('স্ট্যাটাস আপডেট ব্যর্থ হয়েছে', 'error');
         }
       } catch (err) {
+        if (el && prev) el.value = prev;
         showToast('আবার চেষ্টা করুন', 'error');
       }
+    }
+
+    let requestSearchDebounce = null;
+    function handleRequestSearch(e) {
+      clearTimeout(requestSearchDebounce);
+      requestSearchDebounce = setTimeout(() => loadRequests(1), 300);
     }
 
     // Load Donors
@@ -784,8 +847,19 @@
         const data = await fetchAdminJson(donorsUrl, `donors:${params.toString()}`);
 
         if (!data.donors || data.donors.length === 0) {
+          document.getElementById('donorsCards').innerHTML = '<p class="text-center py-8 text-gray-400 text-sm">কোনো ডোনার পাওয়া যায়নি।</p>';
           tbody.innerHTML = '<tr><td colspan="7" class="text-center py-8 text-gray-400">কোনো ডোনার পাওয়া যায়নি।</td></tr>';
-          document.getElementById('donorPaginationInfo').textContent = 'পৃষ্ঠা ০ এর ০ (মোট ০ জন)';
+          document.getElementById('donorsCards').innerHTML = data.donors.map(d => `
+          <div class="p-4 space-y-1.5 text-sm">
+            <div class="flex items-center justify-between gap-2"><b class="text-gray-900">${escapeHtml(d.name)}</b><span class="bg-red-100 text-red-700 px-2 py-0.5 rounded font-black text-xs">${escapeHtml(d.blood_group)}</span></div>
+            <div class="text-xs text-gray-600"><a class="text-blue-600 font-semibold" href="tel:${escapeHtml(d.phone)}">${escapeHtml(d.phone)}</a> · ${escapeHtml(d.district)}, ${escapeHtml(d.area)}</div>
+            <div class="text-xs text-gray-500">সর্বশেষ দান: ${escapeHtml(d.last_donation_date || 'তথ্য নেই')} · মোট ${d.total_donations || 0} বার · ${d.is_available === 1 ? 'প্রস্তুত' : 'বিশ্রামে'}</div>
+            <div class="flex gap-2 pt-1">
+              <button onclick="toggleDonorStatus(${d.id})" class="flex-1 px-3 py-2 rounded-xl border text-xs font-bold ${d.is_available === 1 ? 'bg-amber-50 text-amber-600 border-amber-200' : 'bg-emerald-50 text-emerald-600 border-emerald-200'}">${d.is_available === 1 ? 'বিশ্রামে পাঠান' : 'প্রস্তুত করুন'}</button>
+              <button onclick="deleteDonor(${d.id}, this.dataset.name)" data-name="${escapeHtml(d.name)}" class="flex-1 px-3 py-2 rounded-xl border bg-red-50 text-red-600 border-red-200 text-xs font-bold">আর্কাইভ</button>
+            </div>
+          </div>`).join('');
+        document.getElementById('donorPaginationInfo').textContent = 'পৃষ্ঠা ০ এর ০ (মোট ০ জন)';
           document.getElementById('donorPrevBtn').disabled = true;
           document.getElementById('donorNextBtn').disabled = true;
           return;
