@@ -105,6 +105,57 @@ async function sha256Hex(message) {
 const VALID_BLOOD_GROUPS = new Set(["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]);
 const normalizeBloodGroup = (v) => String(v || '').replace(/\s+/g, '').toUpperCase();
 const normalizeStatus = (v) => String(v || '').trim().toLowerCase();
+
+// Phase 5: RBC compatible donor groups per recipient, in priority order —
+// exact group first, same-ABO Rh- next, other compatible groups after, and
+// O- (universal donor) last so it is conserved for O- recipients, whose only
+// option is O-. Reserve rule (default, pending owner confirmation): when at
+// least 5 exact-group donors are ready, only exact donors are matched.
+const COMPATIBLE_DONORS = {
+  'O-': ['O-'],
+  'O+': ['O+', 'O-'],
+  'A-': ['A-', 'O-'],
+  'A+': ['A+', 'A-', 'O+', 'O-'],
+  'B-': ['B-', 'O-'],
+  'B+': ['B+', 'B-', 'O+', 'O-'],
+  'AB-': ['AB-', 'A-', 'B-', 'O-'],
+  'AB+': ['AB+', 'AB-', 'A+', 'B+', 'A-', 'B-', 'O+', 'O-'],
+};
+const EXACT_RESERVE_THRESHOLD = 5;
+const DONOR_GROUP_EXPR = "COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', ''))";
+const DONOR_READY_WHERE = "deleted_at IS NULL AND is_active = 1 AND (is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now')))";
+
+function compatibleGroups(recipientGroup) {
+  const exact = normalizeBloodGroup(recipientGroup);
+  return COMPATIBLE_DONORS[exact] || [exact];
+}
+
+// Resolve which donor groups to match for a recipient, applying the reserve
+// rule. Returns SQL fragments + binds: `where` (group IN ... + readiness),
+// `rankSql` (CASE ordering exact-first), `isCompatibleSql` (1 when the donor
+// group differs from the recipient's exact group).
+async function compatibleDonorMatch(env, recipientGroup) {
+  const exact = normalizeBloodGroup(recipientGroup);
+  const all = compatibleGroups(exact);
+  let groups = all;
+  if (all.length > 1) {
+    const row = await env.DB.prepare(
+      `SELECT COUNT(*) AS c FROM donors WHERE ${DONOR_GROUP_EXPR} = ? AND ${DONOR_READY_WHERE}`
+    ).bind(exact).first();
+    if ((row?.c || 0) >= EXACT_RESERVE_THRESHOLD) groups = [exact];
+  }
+  const placeholders = groups.map(() => '?').join(', ');
+  const rankCases = groups.map((_, i) => `WHEN ? THEN ${i}`).join(' ');
+  return {
+    exact,
+    groups,
+    where: `${DONOR_GROUP_EXPR} IN (${placeholders}) AND ${DONOR_READY_WHERE}`,
+    whereBinds: [...groups],
+    rankSql: `(CASE ${DONOR_GROUP_EXPR} ${rankCases} ELSE 99 END)`,
+    rankBinds: [...groups],
+    isCompatibleSql: `(CASE WHEN ${DONOR_GROUP_EXPR} = ? THEN 0 ELSE 1 END)`,
+  };
+}
 // Read queries use COALESCE(<norm>, <legacy expression>) so rows written
 // before Phase 3 (norm column NULL) still match during transition.
 const VALID_SUPPORTED_DISTRICTS = new Set(["রংপুর", "নীলফামারী", "দিনাজপুর", "কুড়িগ্রাম", "লালমনিরহাট", "গাইবান্ধা", "ঠাকুরগাঁও", "পঞ্চগড়", "গাজীপুর", "ঢাকা"]);
@@ -157,6 +208,89 @@ function normalizePhone(phone) {
 function isValidPhone(phone) {
   const norm = normalizePhone(phone);
   return /^01[3-9]\d{8}$/.test(norm);
+}
+
+// Free-text date/time (user request 2026-12-30: text boxes, not pickers).
+// Accepts Bengali digits, DD/MM/YYYY, DD-MM-YYYY, YYYY-MM-DD, month names
+// (Bengali/English), আজ/আগামীকাল, and times like সকাল ১০টা / বিকাল ৪টা /
+// রাত ৯টা / 10:30 AM / 14:00. Returns normalized "YYYY-MM-DD HH:MM" (BD time).
+const BN_MONTHS = { 'জানুয়ারি':1,'ফেব্রুয়ারি':2,'মার্চ':3,'এপ্রিল':4,'মে':5,'জুন':6,'জুলাই':7,'আগস্ট':8,'সেপ্টেম্বর':9,'অক্টোবর':10,'নভেম্বর':11,'ডিসেম্বর':12,
+  january:1,february:2,march:3,april:4,may:5,june:6,july:7,august:8,september:9,october:10,november:11,december:12,
+  jan:1,feb:2,mar:3,apr:4,jun:6,jul:7,aug:8,sep:9,sept:9,oct:10,nov:11,dec:12 };
+function bdToday() { return new Date(Date.now() + 6 * 3600 * 1000); } // UTC+6 wall clock as UTC fields
+function parseBnDatePart(text) {
+  const t = normalizeDigits(text).trim().toLowerCase();
+  if (!t) return null;
+  const today = bdToday();
+  if (['আজ','আজকে','today'].includes(t)) return { y: today.getUTCFullYear(), mo: today.getUTCMonth() + 1, d: today.getUTCDate() };
+  if (['আগামীকাল','আগামিকাল','tomorrow'].includes(t)) { const n = new Date(today.getTime() + 86400000); return { y: n.getUTCFullYear(), mo: n.getUTCMonth() + 1, d: n.getUTCDate() }; }
+  let m = t.match(/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})$/);
+  if (m) return validYmd(+m[1], +m[2], +m[3]);
+  m = t.match(/^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{2,4})$/);
+  if (m) { let y = +m[3]; if (y < 100) y += 2000; return validYmd(y, +m[2], +m[1]); }
+  m = t.match(/^(\d{1,2})\s+([^\s,]+)\s*,?\s*(\d{4})$/);
+  if (m && BN_MONTHS[m[2]]) return validYmd(+m[3], BN_MONTHS[m[2]], +m[1]);
+  m = t.match(/^([^\s,]+)\s+(\d{1,2})\s*,?\s*(\d{4})$/);
+  if (m && BN_MONTHS[m[1]]) return validYmd(+m[3], BN_MONTHS[m[1]], +m[2]);
+  return null;
+}
+function validYmd(y, mo, d) {
+  if (y < 2020 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return (dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d) ? { y, mo, d } : null;
+}
+function parseBnTimePart(text) {
+  const raw = normalizeDigits(text).trim().toLowerCase();
+  if (!raw) return null;
+  if (['এখন','এখনই','জরুরি','now','urgent'].includes(raw)) { const n = bdToday(); return { h: n.getUTCHours(), mi: n.getUTCMinutes() }; }
+  const periodMatch = raw.match(/(ভোর|সকাল|দুপুর|বিকাল|বিকেল|সন্ধ্যা|রাত|am|pm)/);
+  const period = periodMatch ? periodMatch[1] : '';
+  const numMatch = raw.match(/(\d{1,2})(?:\s*[:.]\s*(\d{1,2}))?/);
+  if (!numMatch) return null;
+  let h = parseInt(numMatch[1], 10);
+  let mi = numMatch[2] ? parseInt(numMatch[2], 10) : 0;
+  if (!numMatch[2]) { const mm = raw.match(/(\d{1,2})\s*মিনিট/); if (mm) mi = parseInt(mm[1], 10); }
+  if (mi > 59) return null;
+  if (period === 'pm' || period === 'দুপুর' || period === 'বিকাল' || period === 'বিকেল' || period === 'সন্ধ্যা') { if (h < 12) h += 12; }
+  else if (period === 'রাত') { if (h >= 7 && h < 12) h += 12; else if (h === 12) h = 0; }
+  else if (period === 'am' || period === 'ভোর') { if (h === 12) h = 0; }
+  // সকাল ১২টা means noon; সকাল ১-১১ stays AM. No period: 24h as typed.
+  if (h > 23) return null;
+  return { h, mi };
+}
+function parseNeededBy(dateText, timeText, combined) {
+  let datePart = String(dateText || '').trim();
+  let timePart = String(timeText || '').trim();
+  if (!datePart && combined) {
+    // Split combined "31/12/2026 সকাল 10টা" / "2026-12-31 10:00": date is the
+    // leading token(s); try longest date prefix first.
+    const tokens = String(combined).trim().split(/\s+/);
+    for (let i = Math.min(3, tokens.length); i >= 1; i--) {
+      const cand = tokens.slice(0, i).join(' ');
+      if (parseBnDatePart(cand)) { datePart = cand; timePart = tokens.slice(i).join(' '); break; }
+    }
+    if (!datePart) return { error: 'date' };
+  }
+  const date = parseBnDatePart(datePart);
+  if (!date) return { error: 'date' };
+  const today = bdToday();
+  const dateUtc = Date.UTC(date.y, date.mo - 1, date.d);
+  const todayUtc = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate());
+  if (dateUtc < todayUtc) return { error: 'past' };
+  const time = parseBnTimePart(timePart);
+  if (!time) return { error: 'time' };
+  const pad = n => String(n).padStart(2, '0');
+  return { normalized: `${date.y}-${pad(date.mo)}-${pad(date.d)} ${pad(time.h)}:${pad(time.mi)}` };
+}
+function parseLastDonationDate(text) {
+  const t = String(text || '').trim();
+  if (!t) return { normalized: null };
+  const date = parseBnDatePart(t);
+  if (!date) return { error: 'date' };
+  const today = bdToday();
+  if (Date.UTC(date.y, date.mo - 1, date.d) > Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate())) return { error: 'future' };
+  const pad = n => String(n).padStart(2, '0');
+  return { normalized: `${date.y}-${pad(date.mo)}-${pad(date.d)}` };
 }
 
 async function verifyCaptcha(env, token, userAnswer) {
@@ -252,7 +386,7 @@ async function sendTelegramAlert(env, requestData, matchedDonors) {
     const safeReqPhone = escapeHtml(requestData.contact_phone || "");
     const safeNote = escapeHtml(requestData.note);
     const donorListText = matchedDonors?.length
-      ? matchedDonors.slice(0, 10).map((d, i) => formatTelegramDonor(d, i + 1)).join("\n\n")
+      ? matchedDonors.slice(0, 10).map((d, i) => formatTelegramDonor(d, i + 1, true, requestData.blood_group)).join("\n\n")
       : "⚠️ এই মুহূর্তে কোনো প্রস্তুত ডোনার পাওয়া যায়নি।";
     const messageHtml = `🚨 <b>জরুরি রক্তের আবেদন — BRYBDPF</b> 🚨\n` +
       `────────────────────────────\n` +
@@ -336,14 +470,15 @@ export async function retryPendingTelegramDeliveries(env) {
         FROM blood_requests WHERE id = ?
       `).bind(row.request_id).first();
       if (!requestData) continue;
+      const match = await compatibleDonorMatch(env, requestData.blood_group);
       const { results: donors } = await env.DB.prepare(`
-        SELECT name, blood_group, district, thana, area, current_address, phone,
-          (CASE WHEN district = ? AND thana = ? AND ? != '' THEN 1 WHEN district = ? THEN 2 ELSE 3 END) AS proximity_tier
+        SELECT name, blood_group, blood_group_norm, district, thana, area, current_address, phone,
+          (CASE WHEN district = ? AND thana = ? AND ? != '' THEN 1 WHEN district = ? THEN 2 ELSE 3 END) AS proximity_tier,
+          ${match.isCompatibleSql} AS is_compatible
         FROM donors
-        WHERE COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ?
-          AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)
-        ORDER BY proximity_tier ASC, id DESC LIMIT 15
-      `).bind(requestData.district, requestData.thana || '', requestData.thana || '', requestData.district, normalizeBloodGroup(requestData.blood_group)).all();
+        WHERE ${match.where}
+        ORDER BY ${match.rankSql} ASC, proximity_tier ASC, id DESC LIMIT 15
+      `).bind(requestData.district, requestData.thana || '', requestData.thana || '', requestData.district, match.exact, ...match.whereBinds, ...match.rankBinds).all();
       await sendTelegramAlert(env, requestData, donors || []);
     }
   } catch (error) {
@@ -509,7 +644,7 @@ export function isProductionOrigin(origin, env) {
   if (configured) allowed.add(configured);
   return allowed.has(String(origin || "").trim().replace(/\/$/, ""));
 }
-const HTML_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com data:; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+const HTML_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com data:; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 let telegramTablesReady = null;
 let optionalFieldsReady = null;
 async function ensureOptionalFields(env) {
@@ -612,7 +747,7 @@ function truncateTelegramText(value, max = 180) {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-function formatTelegramDonor(donor, index = null, proximity = true) {
+function formatTelegramDonor(donor, index = null, proximity = true, recipientGroup = null) {
   const cleanPhone = String(donor.phone || '').replace(/[^0-9]/g, '');
   const waNumber = cleanPhone.startsWith('88') ? cleanPhone : (cleanPhone.startsWith('0') ? `88${cleanPhone}` : cleanPhone);
   const waUrl = `https://wa.me/${waNumber}`;
@@ -622,7 +757,11 @@ function formatTelegramDonor(donor, index = null, proximity = true) {
     ? (donor.proximity_tier === 1 ? ' • 🎯 একই থানা' : donor.proximity_tier === 2 ? ' • 📍 একই জেলা' : ' • 🌐 নিকটবর্তী')
     : '';
   const number = index === null ? '' : `${index}. `;
-  return `${number}<b>${escapeHtml(truncateTelegramText(donor.name || 'নাম দেওয়া নেই', 100))}</b>\n` +
+  const donorGroup = normalizeBloodGroup(donor.blood_group_norm || donor.blood_group);
+  const compatibleLabel = (recipientGroup && donorGroup && donorGroup !== normalizeBloodGroup(recipientGroup))
+    ? ` 🔄 compatible (${escapeHtml(donorGroup)})`
+    : '';
+  return `${number}<b>${escapeHtml(truncateTelegramText(donor.name || 'নাম দেওয়া নেই', 100))}</b>${compatibleLabel}\n` +
     `🏠 <b>বর্তমান ঠিকানা:</b> ${escapeHtml(currentAddress)}\n` +
     `📍 <b>স্থায়ী ঠিকানা:</b> ${escapeHtml(permanentAddress)}${tier}\n` +
     `📞 <code>${escapeHtml(donor.phone || cleanPhone || 'নম্বর নেই')}</code>  |  <a href="${waUrl}">💬 WhatsApp</a>`;
@@ -938,15 +1077,15 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
       const safePage = Math.max(1, Number(page) || 1);
       const limit = 8;
       const offset = (safePage - 1) * limit;
-      const where = "COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ? AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)";
+      const match = await compatibleDonorMatch(env, req.blood_group);
       const [countRow, donorRows] = await Promise.all([
-        env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${where}`).bind(normalizeBloodGroup(req.blood_group)).first(),
-        env.DB.prepare(`SELECT name, blood_group, phone, area, thana, district, current_address, total_donations FROM donors WHERE ${where} ORDER BY CASE WHEN district = ? THEN 0 ELSE 1 END, id DESC LIMIT ? OFFSET ?`).bind(normalizeBloodGroup(req.blood_group), req.district, limit, offset).all()
+        env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${match.where}`).bind(...match.whereBinds).first(),
+        env.DB.prepare(`SELECT name, blood_group, blood_group_norm, phone, area, thana, district, current_address, total_donations, ${match.isCompatibleSql} AS is_compatible FROM donors WHERE ${match.where} ORDER BY ${match.rankSql} ASC, CASE WHEN district = ? THEN 0 ELSE 1 END, id DESC LIMIT ? OFFSET ?`).bind(match.exact, ...match.whereBinds, ...match.rankBinds, req.district, limit, offset).all()
       ]);
       const total = countRow?.c || 0;
       const totalPages = Math.max(1, Math.ceil(total / limit));
       const donors = donorRows.results || [];
-      const text = `🩸 <b>#${requestId} — ${escapeHtml(req.patient_name)}</b>\nপ্রয়োজন: <code>${escapeHtml(req.blood_group)}</code> | ${escapeHtml(req.district)}\nপৃষ্ঠা ${safePage}/${totalPages} • মোট ${total} জন\n────────────────────\n` + (donors.length ? donors.map((d, i) => `${formatTelegramDonor(d, offset + i + 1, false)}\n🩸 মোট দান: ${Number(d.total_donations) || 0} বার`).join("\n\n") : "⚠️ এই গ্রুপে এখন কোনো প্রস্তুত ডোনার নেই।");
+      const text = `🩸 <b>#${requestId} — ${escapeHtml(req.patient_name)}</b>\nপ্রয়োজন: <code>${escapeHtml(req.blood_group)}</code> | ${escapeHtml(req.district)}\nপৃষ্ঠা ${safePage}/${totalPages} • মোট ${total} জন\n────────────────────\n` + (donors.length ? donors.map((d, i) => `${formatTelegramDonor(d, offset + i + 1, false, req.blood_group)}\n🩸 মোট দান: ${Number(d.total_donations) || 0} বার`).join("\n\n") : "⚠️ এই গ্রুপে এখন কোনো প্রস্তুত ডোনার নেই।");
       const nav = [];
       if (safePage > 1) nav.push({ text: "⬅️ আগের", callback_data: `cb:req:${requestId}:view:${safePage - 1}` });
       if (safePage < totalPages) nav.push({ text: "পরের ➡️", callback_data: `cb:req:${requestId}:view:${safePage + 1}` });
@@ -1479,6 +1618,13 @@ export async function onRequest(context) {
           if (!isValidPhone(cleanPhone)) {
             return json({ error: "সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন (যেমন: 017XXXXXXXX)।", field: "reg-phone" }, 400);
           }
+          const parsedLastDonation = parseLastDonationDate(last_donation_date);
+          if (parsedLastDonation.error === 'future') {
+            return json({ error: "সর্বশেষ রক্তদানের তারিখ ভবিষ্যতের হতে পারে না। উদাহরণ: ০১/০৯/২০২৬", field: "reg-last-date" }, 400);
+          }
+          if (parsedLastDonation.error) {
+            return json({ error: "সর্বশেষ রক্তদানের তারিখ বুঝতে পারিনি। দিন/মাস/বছর এভাবে লিখুন — উদাহরণ: ০১/০৯/২০২৬। জানা না থাকলে খালি রাখুন।", field: "reg-last-date" }, 400);
+          }
           const existing = await env.DB.prepare("SELECT id FROM donors WHERE phone = ?").bind(cleanPhone).first();
           if (existing) {
             return json({ error: "এই মোবাইল নম্বরটি দিয়ে ইতিমধ্যে ডোনার হিসেবে রেজিস্ট্রেশন করা আছে।" }, 409);
@@ -1503,9 +1649,9 @@ export async function onRequest(context) {
             String(current_address).trim().slice(0, 300),
             normalizedAge,
             normalizedGender,
-            last_donation_date || null,
+            parsedLastDonation.normalized,
             Math.max(0, Math.min(1000, parseInt(total_donations || "0", 10) || 0)),
-            agreed_future_donation ? 1 : 0,
+            1, // registering as a donor means willing to donate in future (checkbox removed 2026-12-30); old payloads still accepted
             agreed_data_save ? 1 : 0
           ).run();
 
@@ -1528,7 +1674,7 @@ export async function onRequest(context) {
           if (await isRateLimited(env, `request-create:${ip}`, 10, 60)) return json({ error: "অনেকবার রিকোয়েস্ট করা হয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করুন।" }, 429);
           const body = await request.json();
           const {
-            patient_name, blood_group, units, district, thana, needed_by,
+            patient_name, blood_group, units, district, thana, needed_by, needed_date, needed_time,
             hospital_name, location, note, contact_phone, urgency,
             requester_name, hemoglobin, hemoglobin_unknown,
             captcha_token, captcha_answer, agreed_future_donation, agreed_data_save
@@ -1544,14 +1690,24 @@ export async function onRequest(context) {
           const normalizedHemoglobin = String(hemoglobin || '').trim().slice(0, 30);
           const isHemoglobinUnknown = Number(hemoglobin_unknown) === 1 || hemoglobin_unknown === true;
           const normalizedPatientName = String(patient_name || '').trim().slice(0, 120);
-          const normalizedNeededBy = String(needed_by || '').trim().slice(0, 160);
+          const parsedNeededBy = parseNeededBy(needed_date, needed_time, needed_by);
+          const normalizedNeededBy = parsedNeededBy.normalized || '';
           const normalizedHospital = String(hospital_name || '').trim().slice(0, 180);
           const normalizedLocation = String(location || '').trim().slice(0, 240);
           const normalizedNote = String(note || '').trim().slice(0, 500);
           const normalizedPatientBloodGroup = normalizeBloodGroup(blood_group);
           const parsedUnits = Number(units);
-          if (!normalizedPatientName || !blood_group || !district || !normalizedNeededBy || !normalizedHospital || !normalizedLocation || !contact_phone || !String(requester_name || '').trim() || !normalizedNote || (!normalizedHemoglobin && !isHemoglobinUnknown)) {
+          if (!normalizedPatientName || !blood_group || !district || !(String(needed_by || '').trim() || String(needed_date || '').trim()) || !normalizedHospital || !normalizedLocation || !contact_phone || !String(requester_name || '').trim() || !normalizedNote || (!normalizedHemoglobin && !isHemoglobinUnknown)) {
             return json({ error: "আবেদনের সকল প্রয়োজনীয় তথ্য পূরণ করুন।" }, 400);
+          }
+          if (parsedNeededBy.error === 'past') {
+            return json({ error: "তারিখটি অতীতের হয়ে গেছে। আজ বা আগামী তারিখ লিখুন — উদাহরণ: ৩১/১২/২০২৬", code: "INVALID_NEEDED_DATE", field: "req-needed-date" }, 400);
+          }
+          if (parsedNeededBy.error === 'date') {
+            return json({ error: "তারিখ বুঝতে পারিনি। দিন/মাস/বছর এভাবে লিখুন — উদাহরণ: ৩১/১২/২০২৬ (আজ হলে \"আজ\" লিখলেও হবে)।", code: "INVALID_NEEDED_DATE", field: "req-needed-date" }, 400);
+          }
+          if (parsedNeededBy.error === 'time') {
+            return json({ error: "সময় বুঝতে পারিনি। এভাবে লিখুন — উদাহরণ: সকাল ১০টা, বিকাল ৪টা বা রাত ৯টা।", code: "INVALID_NEEDED_TIME", field: "req-needed-time" }, 400);
           }
           if (!VALID_BLOOD_GROUPS.has(normalizedPatientBloodGroup)) {
             return json({ error: "সঠিক ব্লাড গ্রুপ নির্বাচন করুন।", code: "INVALID_BLOOD_GROUP" }, 400);
@@ -1617,17 +1773,19 @@ export async function onRequest(context) {
           const reqThana = thana ? thana.trim() : "";
           const reqDist = (district || "রংপুর").trim();
 
+          const match = await compatibleDonorMatch(env, blood_group);
           const { results: matchedDonors } = await env.DB.prepare(`
-            SELECT name, blood_group, district, thana, area, current_address, phone,
-              (CASE 
+            SELECT name, blood_group, blood_group_norm, district, thana, area, current_address, phone,
+              (CASE
                 WHEN district = ? AND thana = ? AND ? != '' THEN 1
                 WHEN district = ? THEN 2
                 ELSE 3
-              END) as proximity_tier
-            FROM donors 
-            WHERE COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ? AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)
-            ORDER BY proximity_tier ASC, id DESC LIMIT 15
-          `).bind(reqDist, reqThana, reqThana, reqDist, normalizeBloodGroup(blood_group)).all();
+              END) as proximity_tier,
+              ${match.isCompatibleSql} AS is_compatible
+            FROM donors
+            WHERE ${match.where}
+            ORDER BY ${match.rankSql} ASC, proximity_tier ASC, id DESC LIMIT 15
+          `).bind(reqDist, reqThana, reqThana, reqDist, match.exact, ...match.whereBinds, ...match.rankBinds).all();
 
           ctx.waitUntil(sendTelegramAlert(env, {
             id: reqId,
@@ -1981,14 +2139,15 @@ export async function onRequest(context) {
           const page = Math.max(1, parseInt(url.searchParams.get("page") || "1", 10) || 1);
           const limit = Math.min(50, Math.max(1, parseInt(url.searchParams.get("limit") || "15", 10) || 15));
           const offset = (page - 1) * limit;
-          const where = "COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ? AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)";
-          const count = (await env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${where}`).bind(normalizeBloodGroup(reqItem.blood_group)).first())?.c || 0;
+          const match = await compatibleDonorMatch(env, reqItem.blood_group);
+          const count = (await env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${match.where}`).bind(...match.whereBinds).first())?.c || 0;
           const { results: donors } = await env.DB.prepare(`
-            SELECT id, name, blood_group, district, thana, area, current_address, phone, age, last_donation_date, total_donations,
-              (CASE WHEN district = ? AND thana = ? AND ? != '' THEN 1 WHEN district = ? THEN 2 ELSE 3 END) as proximity_tier
-            FROM donors WHERE ${where}
-            ORDER BY proximity_tier ASC, id DESC LIMIT ? OFFSET ?
-          `).bind(reqDist, reqThana, reqThana, reqDist, normalizeBloodGroup(reqItem.blood_group), limit, offset).all();
+            SELECT id, name, blood_group, blood_group_norm, district, thana, area, current_address, phone, age, last_donation_date, total_donations,
+              (CASE WHEN district = ? AND thana = ? AND ? != '' THEN 1 WHEN district = ? THEN 2 ELSE 3 END) as proximity_tier,
+              ${match.isCompatibleSql} AS is_compatible
+            FROM donors WHERE ${match.where}
+            ORDER BY ${match.rankSql} ASC, proximity_tier ASC, id DESC LIMIT ? OFFSET ?
+          `).bind(reqDist, reqThana, reqThana, reqDist, match.exact, ...match.whereBinds, ...match.rankBinds, limit, offset).all();
 
           return json({ request: reqItem, donors: donors || [], total: count, page, totalPages: Math.max(1, Math.ceil(count / limit)) });
         }

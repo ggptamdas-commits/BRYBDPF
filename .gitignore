@@ -16,3 +16,6 @@ android-apk/manifest-checksum.txt
 android-apk/store_icon.png
 
 .local-backups/
+
+dist/
+assets/app.css
