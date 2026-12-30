@@ -1458,12 +1458,15 @@ export async function onRequest(context) {
           if (normalizedDistrict === "ঢাকা" && !VALID_DHAKA_THANAS.has(normalizedThana)) {
             return json({ error: "ঢাকা জেলার জন্য শুধু সাভার বা আশুলিয়া নির্বাচন করুন।", code: "UNSUPPORTED_DHAKA_AREA" }, 400);
           }
-          if (!agreed_future_donation || !agreed_data_save) {
-            return json({ error: "রেজিস্ট্রেশন সম্পন্ন করতে প্রয়োজনীয় সম্মতিতে টিক দিন।", code: "CONSENT_REQUIRED" }, 400);
+          if (!agreed_data_save) {
+            return json({ error: "রেজিস্ট্রেশন সম্পন্ন করতে সম্মতিতে টিক দিন।", code: "CONSENT_REQUIRED", field: "reg-consent" }, 400);
+          }
+          if (!['Male', 'Female', 'Other'].includes(gender)) {
+            return json({ error: "লিঙ্গ নির্বাচন করুন।", code: "GENDER_REQUIRED", field: "reg-gender" }, 400);
           }
 
           const normalizedAge = parseInt(age, 10);
-          const normalizedGender = ['Male', 'Female', 'Other'].includes(gender) ? gender : 'Male';
+          const normalizedGender = gender;
           const normalizedBloodGroup = normalizeBloodGroup(blood_group);
           if (!Number.isInteger(normalizedAge) || normalizedAge < 18 || normalizedAge > 65) {
             return json({ error: "বয়স ১৮ থেকে ৬৫ বছরের মধ্যে দিন।" }, 400);
@@ -1474,7 +1477,7 @@ export async function onRequest(context) {
 
           const cleanPhone = normalizePhone(phone);
           if (!isValidPhone(cleanPhone)) {
-            return json({ error: "সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন (যেমন: 017XXXXXXXX)।" }, 400);
+            return json({ error: "সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন (যেমন: 017XXXXXXXX)।", field: "reg-phone" }, 400);
           }
           const existing = await env.DB.prepare("SELECT id FROM donors WHERE phone = ?").bind(cleanPhone).first();
           if (existing) {
@@ -1489,7 +1492,7 @@ export async function onRequest(context) {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)
           `);
 
-          await stmt.bind(
+          const donorInsertRes = await stmt.bind(
             name.trim().slice(0, 120),
             normalizedBloodGroup,
             normalizedBloodGroup,
@@ -1507,8 +1510,11 @@ export async function onRequest(context) {
           ).run();
 
           invalidatePublicStatsCache(url.origin, ctx);
+          const donorId = donorInsertRes.meta?.last_row_id || null;
           return json({
             success: true,
+            donor_id: donorId,
+            id: donorId,
             message: "অভিনন্দন! আপনার রক্তদাতা নিবন্ধন সফলভাবে সম্পন্ন হয়েছে।"
           });
         } catch (err) {
@@ -1532,6 +1538,9 @@ export async function onRequest(context) {
             return json({ error: "ক্যাপচা যাচাই ব্যর্থ হয়েছে! অনুগ্রহ করে সঠিক উত্তর দিন।" }, 400);
           }
 
+          if (!agreed_data_save) {
+            return json({ error: "আবেদন সম্পন্ন করতে সম্মতিতে টিক দিন।", code: "CONSENT_REQUIRED", field: "req-consent" }, 400);
+          }
           const normalizedHemoglobin = String(hemoglobin || '').trim().slice(0, 30);
           const isHemoglobinUnknown = Number(hemoglobin_unknown) === 1 || hemoglobin_unknown === true;
           const normalizedPatientName = String(patient_name || '').trim().slice(0, 120);
@@ -1556,7 +1565,7 @@ export async function onRequest(context) {
 
           const cleanPhone = normalizePhone(contact_phone);
           if (!isValidPhone(cleanPhone)) {
-            return json({ error: "সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন (যেমন: 017XXXXXXXX)।", code: "INVALID_PHONE" }, 400);
+            return json({ error: "সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন (যেমন: 017XXXXXXXX)।", code: "INVALID_PHONE", field: "req-phone" }, 400);
           }
 
           const recentRequest = await env.DB.prepare(
@@ -1578,7 +1587,7 @@ export async function onRequest(context) {
               location, contact_phone, urgency, needed_by, note, requester_name,
               status, status_norm, requester_blood_group, requester_current_address, hemoglobin, hemoglobin_unknown,
               agreed_future_donation, agreed_data_save
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', 'pending', ?, ?, ?, ?, 0, 1)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', 'pending', ?, ?, ?, ?, ?, ?)
           `);
 
           const reqInsertRes = await insertReqStmt.bind(
@@ -1598,7 +1607,9 @@ export async function onRequest(context) {
             null,
             null,
             isHemoglobinUnknown ? null : normalizedHemoglobin,
-            isHemoglobinUnknown ? 1 : 0
+            isHemoglobinUnknown ? 1 : 0,
+            agreed_future_donation ? 1 : 0,
+            agreed_data_save ? 1 : 0
           ).run();
 
           const reqId = reqInsertRes.meta?.last_row_id || 1;
@@ -1916,6 +1927,8 @@ export async function onRequest(context) {
 
           const days = parseInt(url.searchParams.get("days") || "0", 10);
           const status = url.searchParams.get("status");
+          const search = String(url.searchParams.get("search") || "").trim().slice(0, 80);
+          const districtFilter = String(url.searchParams.get("district") || "").trim().slice(0, 80);
 
           let query = "SELECT * FROM blood_requests WHERE 1=1";
           const params = [];
@@ -1926,8 +1939,17 @@ export async function onRequest(context) {
           }
 
           if (status && status !== "ALL") {
-            query += " AND LOWER(status) = LOWER(?)";
+            query += " AND COALESCE(status_norm, LOWER(TRIM(status))) = LOWER(?)";
             params.push(status);
+          }
+          if (districtFilter && districtFilter !== "ALL") {
+            query += " AND district = ?";
+            params.push(districtFilter);
+          }
+          if (search) {
+            const like = `%${search.replace(/[%_]/g, "")}%`;
+            query += " AND (patient_name LIKE ? OR requester_name LIKE ? OR contact_phone LIKE ? OR hospital_name LIKE ? OR location LIKE ? OR CAST(id AS TEXT) = ?)";
+            params.push(like, like, like, like, like, search.replace(/[^0-9]/g, "") || search);
           }
 
           const countQuery = query.replace("SELECT *", "SELECT COUNT(*) as c");
