@@ -1,5 +1,9 @@
+# Pages project config. Production bindings/build settings in the Cloudflare
+# dashboard remain the source of truth for deploys. DEPLOY STEP: set dashboard
+# build command to `npm install --no-audit --no-fund && npm run build` and
+# output directory `dist` (see PR notes) so only allowlisted assets publish.
 name = "brybdpf"
-main = "src/index.js"
+pages_build_output_dir = "dist"
 compatibility_date = "2024-09-01"
 compatibility_flags = ["nodejs_compat"]
 
@@ -8,3 +12,11 @@ compatibility_flags = ["nodejs_compat"]
 binding = "DB"
 database_name = "brybdpf-db"
 database_id = "cedeb5e7-0e3b-42fc-97cd-d87dd784e944"
+migrations_dir = "migrations"
+
+[env.preview]
+[[env.preview.d1_databases]]
+binding = "DB"
+database_name = "brybdpf-preview-db"
+database_id = "8c01c80a-647b-4d37-a933-67745031209a"
+migrations_dir = "migrations"
