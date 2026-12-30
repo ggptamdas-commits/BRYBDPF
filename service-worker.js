@@ -1,4 +1,4 @@
-const CACHE_NAME = 'brybdpf-shell-v2';
+const CACHE_NAME = 'brybdpf-shell-v3';
 const SHELL_ASSETS = [
   '/',
   '/manifest.webmanifest',
@@ -50,8 +50,9 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  // Static shell assets use stale-while-revalidate for fast repeat visits.
-  if (SHELL_ASSETS.includes(url.pathname)) {
+  // Static shell assets (and the hashed CSS bundle) use
+  // stale-while-revalidate for fast repeat visits and styled offline use.
+  if (SHELL_ASSETS.includes(url.pathname) || url.pathname.startsWith('/assets/')) {
     event.respondWith(
       caches.match(request).then(cached => {
         const refresh = fetch(request).then(response => {

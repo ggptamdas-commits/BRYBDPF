@@ -13,3 +13,4 @@ README.md
 SECURITY.md
 BRYBDPF_*.md
 .gitignore
+tailwind.config.js

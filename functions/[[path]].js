@@ -105,6 +105,57 @@ async function sha256Hex(message) {
 const VALID_BLOOD_GROUPS = new Set(["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]);
 const normalizeBloodGroup = (v) => String(v || '').replace(/\s+/g, '').toUpperCase();
 const normalizeStatus = (v) => String(v || '').trim().toLowerCase();
+
+// Phase 5: RBC compatible donor groups per recipient, in priority order —
+// exact group first, same-ABO Rh- next, other compatible groups after, and
+// O- (universal donor) last so it is conserved for O- recipients, whose only
+// option is O-. Reserve rule (default, pending owner confirmation): when at
+// least 5 exact-group donors are ready, only exact donors are matched.
+const COMPATIBLE_DONORS = {
+  'O-': ['O-'],
+  'O+': ['O+', 'O-'],
+  'A-': ['A-', 'O-'],
+  'A+': ['A+', 'A-', 'O+', 'O-'],
+  'B-': ['B-', 'O-'],
+  'B+': ['B+', 'B-', 'O+', 'O-'],
+  'AB-': ['AB-', 'A-', 'B-', 'O-'],
+  'AB+': ['AB+', 'AB-', 'A+', 'B+', 'A-', 'B-', 'O+', 'O-'],
+};
+const EXACT_RESERVE_THRESHOLD = 5;
+const DONOR_GROUP_EXPR = "COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', ''))";
+const DONOR_READY_WHERE = "deleted_at IS NULL AND is_active = 1 AND (is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now')))";
+
+function compatibleGroups(recipientGroup) {
+  const exact = normalizeBloodGroup(recipientGroup);
+  return COMPATIBLE_DONORS[exact] || [exact];
+}
+
+// Resolve which donor groups to match for a recipient, applying the reserve
+// rule. Returns SQL fragments + binds: `where` (group IN ... + readiness),
+// `rankSql` (CASE ordering exact-first), `isCompatibleSql` (1 when the donor
+// group differs from the recipient's exact group).
+async function compatibleDonorMatch(env, recipientGroup) {
+  const exact = normalizeBloodGroup(recipientGroup);
+  const all = compatibleGroups(exact);
+  let groups = all;
+  if (all.length > 1) {
+    const row = await env.DB.prepare(
+      `SELECT COUNT(*) AS c FROM donors WHERE ${DONOR_GROUP_EXPR} = ? AND ${DONOR_READY_WHERE}`
+    ).bind(exact).first();
+    if ((row?.c || 0) >= EXACT_RESERVE_THRESHOLD) groups = [exact];
+  }
+  const placeholders = groups.map(() => '?').join(', ');
+  const rankCases = groups.map((_, i) => `WHEN ? THEN ${i}`).join(' ');
+  return {
+    exact,
+    groups,
+    where: `${DONOR_GROUP_EXPR} IN (${placeholders}) AND ${DONOR_READY_WHERE}`,
+    whereBinds: [...groups],
+    rankSql: `(CASE ${DONOR_GROUP_EXPR} ${rankCases} ELSE 99 END)`,
+    rankBinds: [...groups],
+    isCompatibleSql: `(CASE WHEN ${DONOR_GROUP_EXPR} = ? THEN 0 ELSE 1 END)`,
+  };
+}
 // Read queries use COALESCE(<norm>, <legacy expression>) so rows written
 // before Phase 3 (norm column NULL) still match during transition.
 const VALID_SUPPORTED_DISTRICTS = new Set(["রংপুর", "নীলফামারী", "দিনাজপুর", "কুড়িগ্রাম", "লালমনিরহাট", "গাইবান্ধা", "ঠাকুরগাঁও", "পঞ্চগড়", "গাজীপুর", "ঢাকা"]);
@@ -252,7 +303,7 @@ async function sendTelegramAlert(env, requestData, matchedDonors) {
     const safeReqPhone = escapeHtml(requestData.contact_phone || "");
     const safeNote = escapeHtml(requestData.note);
     const donorListText = matchedDonors?.length
-      ? matchedDonors.slice(0, 10).map((d, i) => formatTelegramDonor(d, i + 1)).join("\n\n")
+      ? matchedDonors.slice(0, 10).map((d, i) => formatTelegramDonor(d, i + 1, true, requestData.blood_group)).join("\n\n")
       : "⚠️ এই মুহূর্তে কোনো প্রস্তুত ডোনার পাওয়া যায়নি।";
     const messageHtml = `🚨 <b>জরুরি রক্তের আবেদন — BRYBDPF</b> 🚨\n` +
       `────────────────────────────\n` +
@@ -336,14 +387,15 @@ export async function retryPendingTelegramDeliveries(env) {
         FROM blood_requests WHERE id = ?
       `).bind(row.request_id).first();
       if (!requestData) continue;
+      const match = await compatibleDonorMatch(env, requestData.blood_group);
       const { results: donors } = await env.DB.prepare(`
-        SELECT name, blood_group, district, thana, area, current_address, phone,
-          (CASE WHEN district = ? AND thana = ? AND ? != '' THEN 1 WHEN district = ? THEN 2 ELSE 3 END) AS proximity_tier
+        SELECT name, blood_group, blood_group_norm, district, thana, area, current_address, phone,
+          (CASE WHEN district = ? AND thana = ? AND ? != '' THEN 1 WHEN district = ? THEN 2 ELSE 3 END) AS proximity_tier,
+          ${match.isCompatibleSql} AS is_compatible
         FROM donors
-        WHERE COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ?
-          AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)
-        ORDER BY proximity_tier ASC, id DESC LIMIT 15
-      `).bind(requestData.district, requestData.thana || '', requestData.thana || '', requestData.district, normalizeBloodGroup(requestData.blood_group)).all();
+        WHERE ${match.where}
+        ORDER BY ${match.rankSql} ASC, proximity_tier ASC, id DESC LIMIT 15
+      `).bind(requestData.district, requestData.thana || '', requestData.thana || '', requestData.district, match.exact, ...match.whereBinds, ...match.rankBinds).all();
       await sendTelegramAlert(env, requestData, donors || []);
     }
   } catch (error) {
@@ -509,7 +561,7 @@ export function isProductionOrigin(origin, env) {
   if (configured) allowed.add(configured);
   return allowed.has(String(origin || "").trim().replace(/\/$/, ""));
 }
-const HTML_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com data:; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+const HTML_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com data:; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 let telegramTablesReady = null;
 let optionalFieldsReady = null;
 async function ensureOptionalFields(env) {
@@ -612,7 +664,7 @@ function truncateTelegramText(value, max = 180) {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-function formatTelegramDonor(donor, index = null, proximity = true) {
+function formatTelegramDonor(donor, index = null, proximity = true, recipientGroup = null) {
   const cleanPhone = String(donor.phone || '').replace(/[^0-9]/g, '');
   const waNumber = cleanPhone.startsWith('88') ? cleanPhone : (cleanPhone.startsWith('0') ? `88${cleanPhone}` : cleanPhone);
   const waUrl = `https://wa.me/${waNumber}`;
@@ -622,7 +674,11 @@ function formatTelegramDonor(donor, index = null, proximity = true) {
     ? (donor.proximity_tier === 1 ? ' • 🎯 একই থানা' : donor.proximity_tier === 2 ? ' • 📍 একই জেলা' : ' • 🌐 নিকটবর্তী')
     : '';
   const number = index === null ? '' : `${index}. `;
-  return `${number}<b>${escapeHtml(truncateTelegramText(donor.name || 'নাম দেওয়া নেই', 100))}</b>\n` +
+  const donorGroup = normalizeBloodGroup(donor.blood_group_norm || donor.blood_group);
+  const compatibleLabel = (recipientGroup && donorGroup && donorGroup !== normalizeBloodGroup(recipientGroup))
+    ? ` 🔄 compatible (${escapeHtml(donorGroup)})`
+    : '';
+  return `${number}<b>${escapeHtml(truncateTelegramText(donor.name || 'নাম দেওয়া নেই', 100))}</b>${compatibleLabel}\n` +
     `🏠 <b>বর্তমান ঠিকানা:</b> ${escapeHtml(currentAddress)}\n` +
     `📍 <b>স্থায়ী ঠিকানা:</b> ${escapeHtml(permanentAddress)}${tier}\n` +
     `📞 <code>${escapeHtml(donor.phone || cleanPhone || 'নম্বর নেই')}</code>  |  <a href="${waUrl}">💬 WhatsApp</a>`;
@@ -938,15 +994,15 @@ async function handleTelegramUpdate(update, env, ctx, publicOrigin = null) {
       const safePage = Math.max(1, Number(page) || 1);
       const limit = 8;
       const offset = (safePage - 1) * limit;
-      const where = "COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ? AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)";
+      const match = await compatibleDonorMatch(env, req.blood_group);
       const [countRow, donorRows] = await Promise.all([
-        env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${where}`).bind(normalizeBloodGroup(req.blood_group)).first(),
-        env.DB.prepare(`SELECT name, blood_group, phone, area, thana, district, current_address, total_donations FROM donors WHERE ${where} ORDER BY CASE WHEN district = ? THEN 0 ELSE 1 END, id DESC LIMIT ? OFFSET ?`).bind(normalizeBloodGroup(req.blood_group), req.district, limit, offset).all()
+        env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${match.where}`).bind(...match.whereBinds).first(),
+        env.DB.prepare(`SELECT name, blood_group, blood_group_norm, phone, area, thana, district, current_address, total_donations, ${match.isCompatibleSql} AS is_compatible FROM donors WHERE ${match.where} ORDER BY ${match.rankSql} ASC, CASE WHEN district = ? THEN 0 ELSE 1 END, id DESC LIMIT ? OFFSET ?`).bind(match.exact, ...match.whereBinds, ...match.rankBinds, req.district, limit, offset).all()
       ]);
       const total = countRow?.c || 0;
       const totalPages = Math.max(1, Math.ceil(total / limit));
       const donors = donorRows.results || [];
-      const text = `🩸 <b>#${requestId} — ${escapeHtml(req.patient_name)}</b>\nপ্রয়োজন: <code>${escapeHtml(req.blood_group)}</code> | ${escapeHtml(req.district)}\nপৃষ্ঠা ${safePage}/${totalPages} • মোট ${total} জন\n────────────────────\n` + (donors.length ? donors.map((d, i) => `${formatTelegramDonor(d, offset + i + 1, false)}\n🩸 মোট দান: ${Number(d.total_donations) || 0} বার`).join("\n\n") : "⚠️ এই গ্রুপে এখন কোনো প্রস্তুত ডোনার নেই।");
+      const text = `🩸 <b>#${requestId} — ${escapeHtml(req.patient_name)}</b>\nপ্রয়োজন: <code>${escapeHtml(req.blood_group)}</code> | ${escapeHtml(req.district)}\nপৃষ্ঠা ${safePage}/${totalPages} • মোট ${total} জন\n────────────────────\n` + (donors.length ? donors.map((d, i) => `${formatTelegramDonor(d, offset + i + 1, false, req.blood_group)}\n🩸 মোট দান: ${Number(d.total_donations) || 0} বার`).join("\n\n") : "⚠️ এই গ্রুপে এখন কোনো প্রস্তুত ডোনার নেই।");
       const nav = [];
       if (safePage > 1) nav.push({ text: "⬅️ আগের", callback_data: `cb:req:${requestId}:view:${safePage - 1}` });
       if (safePage < totalPages) nav.push({ text: "পরের ➡️", callback_data: `cb:req:${requestId}:view:${safePage + 1}` });
@@ -1617,17 +1673,19 @@ export async function onRequest(context) {
           const reqThana = thana ? thana.trim() : "";
           const reqDist = (district || "রংপুর").trim();
 
+          const match = await compatibleDonorMatch(env, blood_group);
           const { results: matchedDonors } = await env.DB.prepare(`
-            SELECT name, blood_group, district, thana, area, current_address, phone,
-              (CASE 
+            SELECT name, blood_group, blood_group_norm, district, thana, area, current_address, phone,
+              (CASE
                 WHEN district = ? AND thana = ? AND ? != '' THEN 1
                 WHEN district = ? THEN 2
                 ELSE 3
-              END) as proximity_tier
-            FROM donors 
-            WHERE COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ? AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)
-            ORDER BY proximity_tier ASC, id DESC LIMIT 15
-          `).bind(reqDist, reqThana, reqThana, reqDist, normalizeBloodGroup(blood_group)).all();
+              END) as proximity_tier,
+              ${match.isCompatibleSql} AS is_compatible
+            FROM donors
+            WHERE ${match.where}
+            ORDER BY ${match.rankSql} ASC, proximity_tier ASC, id DESC LIMIT 15
+          `).bind(reqDist, reqThana, reqThana, reqDist, match.exact, ...match.whereBinds, ...match.rankBinds).all();
 
           ctx.waitUntil(sendTelegramAlert(env, {
             id: reqId,
@@ -1981,14 +2039,15 @@ export async function onRequest(context) {
           const page = Math.max(1, parseInt(url.searchParams.get("page") || "1", 10) || 1);
           const limit = Math.min(50, Math.max(1, parseInt(url.searchParams.get("limit") || "15", 10) || 15));
           const offset = (page - 1) * limit;
-          const where = "COALESCE(blood_group_norm, REPLACE(UPPER(TRIM(blood_group)), ' ', '')) = ? AND deleted_at IS NULL AND ((is_available = 1 OR (next_available_date IS NOT NULL AND next_available_date <= date('now'))) AND is_active = 1)";
-          const count = (await env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${where}`).bind(normalizeBloodGroup(reqItem.blood_group)).first())?.c || 0;
+          const match = await compatibleDonorMatch(env, reqItem.blood_group);
+          const count = (await env.DB.prepare(`SELECT COUNT(*) AS c FROM donors WHERE ${match.where}`).bind(...match.whereBinds).first())?.c || 0;
           const { results: donors } = await env.DB.prepare(`
-            SELECT id, name, blood_group, district, thana, area, current_address, phone, age, last_donation_date, total_donations,
-              (CASE WHEN district = ? AND thana = ? AND ? != '' THEN 1 WHEN district = ? THEN 2 ELSE 3 END) as proximity_tier
-            FROM donors WHERE ${where}
-            ORDER BY proximity_tier ASC, id DESC LIMIT ? OFFSET ?
-          `).bind(reqDist, reqThana, reqThana, reqDist, normalizeBloodGroup(reqItem.blood_group), limit, offset).all();
+            SELECT id, name, blood_group, blood_group_norm, district, thana, area, current_address, phone, age, last_donation_date, total_donations,
+              (CASE WHEN district = ? AND thana = ? AND ? != '' THEN 1 WHEN district = ? THEN 2 ELSE 3 END) as proximity_tier,
+              ${match.isCompatibleSql} AS is_compatible
+            FROM donors WHERE ${match.where}
+            ORDER BY ${match.rankSql} ASC, proximity_tier ASC, id DESC LIMIT ? OFFSET ?
+          `).bind(reqDist, reqThana, reqThana, reqDist, match.exact, ...match.whereBinds, ...match.rankBinds, limit, offset).all();
 
           return json({ request: reqItem, donors: donors || [], total: count, page, totalPages: Math.max(1, Math.ceil(count / limit)) });
         }
