@@ -134,6 +134,8 @@ CREATE TABLE IF NOT EXISTS telegram_alert_deliveries (
   last_attempt_at TEXT,
   next_attempt_at TEXT,
   delivered_at TEXT,
+  alerted_at TEXT,
+  alert_attempts INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (request_id, admin_uid)
 );
 
@@ -162,3 +164,30 @@ CREATE TABLE IF NOT EXISTS captcha_challenges (
   created_at TEXT DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_captcha_expires ON captcha_challenges(expires_at);
+
+-- Phase 2 Telegram reliability (additive; runtime DDL in ensureTelegramTables
+-- applies the same columns to existing databases).
+CREATE TABLE IF NOT EXISTS telegram_update_receipts (
+  update_id INTEGER PRIMARY KEY,
+  received_at TEXT DEFAULT (datetime('now')),
+  status TEXT NOT NULL DEFAULT 'done',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  processed_at TEXT,
+  updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tg_receipt_status ON telegram_update_receipts(status, updated_at);
+
+CREATE TABLE IF NOT EXISTS telegram_alert_claims (
+  request_id INTEGER PRIMARY KEY,
+  claimed_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS donation_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  donor_id INTEGER NOT NULL,
+  donation_date TEXT NOT NULL,
+  admin_uid TEXT,
+  created_at TEXT DEFAULT (datetime('now')),
+  UNIQUE(donor_id, donation_date)
+);
